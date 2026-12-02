@@ -88,3 +88,93 @@ func TestMigrateV2ToV21OIDCColumns(t *testing.T) {
 		}
 	}
 }
+
+// TestMigrateReconcilesEarlyV210DatabaseWithoutDataLoss 模拟早期 2.1.0 实例（已记录
+// v2.1.0 迁移但只有 OIDC 列、缺少 source_usage 且 sessions 仍含 csrf_token_hash NOT NULL），
+// 验证启动迁移能自动、幂等、无损地收敛到完整 2.1.0 表结构并支持正常创建会话。
+func TestMigrateReconcilesEarlyV210DatabaseWithoutDataLoss(t *testing.T) {
+	conn := newV2LegacyDB(t)
+	ctx := context.Background()
+
+	// 仅应用早期 2.1.0 的 4 条 OIDC SQL，并写入 v2.1.0 迁移记录。
+	earlyV210SQL := `
+ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN oidc_iss TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN oidc_sub TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX idx_users_oidc ON users(oidc_iss, oidc_sub) WHERE oidc_sub != '';
+`
+	if _, err := conn.ExecContext(ctx, earlyV210SQL); err != nil {
+		t.Fatalf("apply early v2.1.0 sql: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES ('v2.1.0', ?)`,
+		time.Now().UTC()); err != nil {
+		t.Fatalf("record early v2.1.0: %v", err)
+	}
+
+	// 写入存量业务数据（用户、旧明文会话、存储源、文件台账）。
+	if _, err := conn.ExecContext(ctx, `INSERT INTO users
+  (id, user_public_id, username, display_name, password_hash, role, is_disabled, email, oidc_iss, oidc_sub, created_at, updated_at)
+  VALUES (1, 'pub-admin', 'admin', 'Admin', 'hash', 'super_admin', 0, 'a@example.com', 'https://idp.test', 'sub-admin', datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO sessions
+  (session_id, user_id, csrf_token_hash, expires_at, created_at, last_seen_at, user_agent, ip_address)
+  VALUES ('plaintext-old-session', 1, 'old-csrf-hash', datetime('now', '+1 day'), datetime('now'), datetime('now'), 'ua', '127.0.0.1')`); err != nil {
+		t.Fatalf("seed legacy session: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO storage_sources
+  (id, key, name, root_path, quota_bytes, webdav_enabled, s3_enabled, is_disabled, created_at, updated_at)
+  VALUES (1, 'src-demo0000000001', 'Demo', '/tmp/demo', 0, 1, 1, 0, datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+
+	// 升级前校验应明确检测到结构不一致。
+	if err := VerifySchema(conn); err == nil {
+		t.Fatal("VerifySchema() accepted unconverged early v2.1.0 database")
+	}
+
+	// 执行 Migrate 应自动收敛，无需删库重建。
+	if err := Migrate(conn); err != nil {
+		t.Fatalf("Migrate() on early v2.1.0 db: %v", err)
+	}
+	if err := VerifySchema(conn); err != nil {
+		t.Fatalf("VerifySchema() after reconcile: %v", err)
+	}
+
+	// 存量用户与存储源数据必须完好保留，旧明文会话已清空。
+	var username, oidcSub string
+	if err := conn.QueryRowContext(ctx, `SELECT username, oidc_sub FROM users WHERE id = 1`).Scan(&username, &oidcSub); err != nil {
+		t.Fatalf("read preserved user: %v", err)
+	}
+	if username != "admin" || oidcSub != "sub-admin" {
+		t.Fatalf("unexpected preserved user: username=%q oidcSub=%q", username, oidcSub)
+	}
+	var sourceCount int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_sources WHERE id = 1`).Scan(&sourceCount); err != nil || sourceCount != 1 {
+		t.Fatalf("preserved source count=%d err=%v", sourceCount, err)
+	}
+	var legacySessionCount int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&legacySessionCount); err != nil || legacySessionCount != 0 {
+		t.Fatalf("expected legacy plaintext sessions cleared, got count=%d err=%v", legacySessionCount, err)
+	}
+
+	// 新版登录写入（不含 csrf_token_hash）与 source_usage 写入均可正常工作。
+	if _, err := conn.ExecContext(ctx, `INSERT INTO sessions
+  (session_id, user_id, expires_at, created_at, last_seen_at, user_agent, ip_address)
+  VALUES ('hashed-session-id', 1, datetime('now', '+1 day'), datetime('now'), datetime('now'), 'ua', '127.0.0.1')`); err != nil {
+		t.Fatalf("insert new-schema session failed: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO source_usage (storage_source_id, usage_bytes, calibrated_at) VALUES (1, 1024, datetime('now'))`); err != nil {
+		t.Fatalf("insert source_usage failed: %v", err)
+	}
+
+	// 再次执行 Migrate 必须幂等，不得清空已新建的合法哈希会话。
+	if err := Migrate(conn); err != nil {
+		t.Fatalf("second Migrate(): %v", err)
+	}
+	var activeSessions int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE session_id = 'hashed-session-id'`).Scan(&activeSessions); err != nil || activeSessions != 1 {
+		t.Fatalf("repeat Migrate() lost active session: count=%d err=%v", activeSessions, err)
+	}
+}

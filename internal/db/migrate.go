@@ -125,46 +125,156 @@ func Migrate(conn *sql.DB) error {
 			pending = append(pending, file)
 		}
 	}
-	if len(pending) == 0 {
+	if len(pending) > 0 {
+		if _, err := pinned.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+			return fmt.Errorf("迁移前关闭外键强制失败: %w", err)
+		}
+		defer func() {
+			_, _ = pinned.ExecContext(ctx, `PRAGMA foreign_keys=ON`)
+		}()
+
+		for _, file := range pending {
+			sqlBytes, err := migrations.FS.ReadFile(file.name)
+			if err != nil {
+				return fmt.Errorf("读取迁移 %s 失败: %w", file.name, err)
+			}
+			tx, err := pinned.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("执行迁移 %s 失败: %w", file.name, err)
+			}
+			version := strings.TrimSuffix(file.name, ".sql")
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+				version, time.Now().UTC()); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("记录迁移版本 %s 失败: %w", file.name, err)
+			}
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("提交迁移 %s 失败: %w", file.name, err)
+			}
+			applied[version] = true
+		}
+		if _, err := pinned.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+			return fmt.Errorf("恢复外键强制失败: %w", err)
+		}
+		if err := verifyForeignKeyIntegrity(ctx, pinned); err != nil {
+			return err
+		}
+	}
+
+	// 兼容早期 2.1.0 开发/预发布实例：在未发布阶段将增量配额表与 sessions 哈希化合入
+	// v2.1.0.sql 之前，已有实例可能已记录 v2.1.0。此处做幂等且无损的结构收敛，
+	// 避免存量库跳过建表或残留 csrf_token_hash NOT NULL 导致登录后报错。
+	if applied["v2.1.0"] {
+		if err := reconcileV210Schema(ctx, pinned); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcileV210Schema 将早期已标记 v2.1.0 但缺少后期合入表结构变更的数据库幂等收敛到
+// 完整 v2.1.0 schema，保留全部业务数据（仅在重建旧 sessions 表时清空明文会话）。
+func reconcileV210Schema(ctx context.Context, pinned *sql.Conn) error {
+	hasSourceUsage, err := tableExists(ctx, pinned, "source_usage")
+	if err != nil {
+		return fmt.Errorf("检查 source_usage 表失败: %w", err)
+	}
+	hasLegacyCSRFCol, err := tableHasColumn(ctx, pinned, "sessions", "csrf_token_hash")
+	if err != nil {
+		return fmt.Errorf("检查 sessions 表结构失败: %w", err)
+	}
+	if hasSourceUsage && !hasLegacyCSRFCol {
 		return nil
 	}
 
 	if _, err := pinned.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
-		return fmt.Errorf("迁移前关闭外键强制失败: %w", err)
+		return fmt.Errorf("收敛 v2.1.0 表结构前关闭外键强制失败: %w", err)
 	}
 	defer func() {
 		_, _ = pinned.ExecContext(ctx, `PRAGMA foreign_keys=ON`)
 	}()
 
-	for _, file := range pending {
-		sqlBytes, err := migrations.FS.ReadFile(file.name)
-		if err != nil {
-			return fmt.Errorf("读取迁移 %s 失败: %w", file.name, err)
-		}
-		tx, err := pinned.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("执行迁移 %s 失败: %w", file.name, err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-			strings.TrimSuffix(file.name, ".sql"), time.Now().UTC()); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("记录迁移版本 %s 失败: %w", file.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("提交迁移 %s 失败: %w", file.name, err)
-		}
-	}
-	if _, err := pinned.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
-		return fmt.Errorf("恢复外键强制失败: %w", err)
-	}
-	if err := verifyForeignKeyIntegrity(ctx, pinned); err != nil {
+	tx, err := pinned.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer tx.Rollback()
+
+	if !hasSourceUsage {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS source_usage (
+  storage_source_id INTEGER PRIMARY KEY REFERENCES storage_sources(id) ON DELETE CASCADE,
+  usage_bytes INTEGER NOT NULL DEFAULT 0 CHECK(usage_bytes >= 0),
+  calibrated_at DATETIME NOT NULL
+)`); err != nil {
+			return fmt.Errorf("补建 v2.1.0 source_usage 表失败: %w", err)
+		}
+	}
+	if hasLegacyCSRFCol {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE sessions_v21_reconcile (
+  session_id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  expires_at DATETIME NOT NULL,
+  created_at DATETIME NOT NULL,
+  last_seen_at DATETIME NOT NULL,
+  user_agent TEXT,
+  ip_address TEXT,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+DROP TABLE sessions;
+ALTER TABLE sessions_v21_reconcile RENAME TO sessions;`); err != nil {
+			return fmt.Errorf("收敛 v2.1.0 sessions 表结构失败: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交 v2.1.0 表结构收敛失败: %w", err)
+	}
+	if _, err := pinned.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+		return fmt.Errorf("收敛 v2.1.0 后恢复外键强制失败: %w", err)
+	}
+	return verifyForeignKeyIntegrity(ctx, pinned)
+}
+
+func tableExists(ctx context.Context, conn *sql.Conn, table string) (bool, error) {
+	var count int
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+func tableColumns(ctx context.Context, conn *sql.Conn, table string) (map[string]bool, error) {
+	// 表名仅来自内部硬编码白名单，不接受外部用户输入。
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, ctype      string
+			dflt             any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+func tableHasColumn(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	cols, err := tableColumns(ctx, conn, table)
+	if err != nil {
+		return false, err
+	}
+	return cols[column], nil
 }
 
 // verifyForeignKeyIntegrity 在迁移后确认没有悬空引用，防止迁移副本漏行。

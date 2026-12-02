@@ -193,6 +193,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	sessionID, _, err := s.sessions.Create(u.ID, ua, ip)
 	if err != nil {
 		finished = true
+		s.logger.Error("创建 OIDC 登录会话失败", "user_id", u.ID, "err", err)
 		s.oidcAuditFailure(&u.ID, "oidc_login_failed", ip, ua, oidcErrInternal)
 		s.oidcRedirectError(w, r, oidcErrInternal)
 		return

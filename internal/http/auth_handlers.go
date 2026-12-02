@@ -195,12 +195,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			fail(nil)
 			return
 		}
+		s.logger.Error("登录查询用户失败", "username", req.Username, "err", err)
 		WriteError(w, r, CodeInternalError, "登录失败", nil)
 		return
 	}
 
 	hash, err := s.users.PasswordHashByUsername(req.Username)
 	if err != nil {
+		s.logger.Error("登录读取密码哈希失败", "user_id", u.ID, "err", err)
 		WriteError(w, r, CodeInternalError, "登录失败", nil)
 		return
 	}
@@ -215,6 +217,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	sessionID, csrfToken, err := s.sessions.Create(u.ID, ua, ip)
 	if err != nil {
+		s.logger.Error("创建登录会话失败", "user_id", u.ID, "err", err)
 		WriteError(w, r, CodeInternalError, "创建会话失败", nil)
 		return
 	}

@@ -170,3 +170,21 @@ func TestIsUniqueConstraintDetectsSQLiteCodes(t *testing.T) {
 		t.Fatalf("unique column conflict check failed: err=%v", uniqErr)
 	}
 }
+
+func TestVerifySchemaDetectsDrift(t *testing.T) {
+	conn, err := Open(filepath.Join(t.TempDir(), "omnistore.db"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	defer conn.Close()
+
+	if err := VerifySchema(conn); err != nil {
+		t.Fatalf("VerifySchema() on healthy db: %v", err)
+	}
+	if _, err := conn.Exec(`DROP TABLE source_usage`); err != nil {
+		t.Fatalf("drop source_usage: %v", err)
+	}
+	if err := VerifySchema(conn); err == nil {
+		t.Fatal("VerifySchema() did not fail when source_usage was missing")
+	}
+}

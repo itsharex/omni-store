@@ -102,6 +102,10 @@ func Open(dbPath string) (*sql.DB, error) {
 		conn.Close()
 		return nil, err
 	}
+	if err := VerifySchema(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	return conn, nil
 }
 

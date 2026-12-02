@@ -84,6 +84,9 @@ func New(cfg *config.Config, pool *db.Pool, logger *slog.Logger) (*App, error) {
 
 	writeDB := pool.Write()
 	readDB := pool.Read()
+	if err := db.VerifySchema(writeDB); err != nil {
+		return nil, err
+	}
 	life := lifecycle.NewManager()
 
 	userSvc := users.NewService(writeDB)
