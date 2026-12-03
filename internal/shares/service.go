@@ -110,13 +110,13 @@ type unlockLimiter struct {
 }
 
 type Service struct {
-	db              *sql.DB
-	rdb             *sql.DB
-	sources         *sources.Service
-	files           *files.Service
-	publicURL       string
-	limiter         unlockLimiter
-	sessionSweepMu  sync.Mutex
+	db               *sql.DB
+	rdb              *sql.DB
+	sources          *sources.Service
+	files            *files.Service
+	publicURL        string
+	limiter          unlockLimiter
+	sessionSweepMu   sync.Mutex
 	lastSessionSweep time.Time
 }
 

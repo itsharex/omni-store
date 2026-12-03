@@ -134,24 +134,26 @@ export const IconUser = shim(PersonRegular)
 export const IconUserPlus = shim(PersonAddRegular)
 export const IconWarning = shim(WarningRegular)
 
-// OmniStore 品牌标：立方体箱子里的六边形核心（对应设计稿的蓝色方块 logo）。
-// 底色与描边写死品牌对，不跟随容器的 currentColor —— 深色下容器文字是白色，
-// 依赖 currentColor 会把方块染成白色、白色描边随之消失。
+// OmniStore 品牌标：云朵与品牌蓝环交扣图形（与 public/logo.svg 同源）。
+// 云朵走中性主前景色、圆环走品牌描边色，浅色/深色主题下自动翻转并保持高对比度。
 export function LogoMark({ size = 28 }: { size?: number }) {
+  const width = Math.round((size * 4) / 3)
   return (
-    <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true">
-      <rect width="28" height="28" rx="7" fill={tokens.colorBrandBackground} />
+    <svg
+      width={width}
+      height={size}
+      viewBox="0 0 64 48"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0 }}
+    >
       <path
-        d="M14 6.8l6 3.4v7.6l-6 3.4-6-3.4v-7.6l6-3.4Z"
-        stroke={tokens.colorNeutralForegroundOnBrand}
-        strokeWidth="1.7"
-        strokeLinejoin="round"
+        fill={tokens.colorNeutralForeground1}
+        d="M47.612 14.165 A18.474 18.474 0 0 0 15.02 16.663 A12.905 12.905 0 1 0 14.905 42.474 H31.974 A18.474 18.474 0 0 0 50.403 22.714 A6.817 6.817 0 0 0 48.886 22.543 H46.961 A6.817 6.817 0 0 0 46.163 22.59 A14.258 14.258 0 0 1 31.974 38.258 H14.905 A8.69 8.69 0 1 1 17.949 21.428 A14.258 14.258 0 0 1 42.817 14.741 A15.195 15.195 0 0 1 46.961 14.165 H47.612 Z"
       />
       <path
-        d="M8.3 10.5L14 13.7l5.7-3.2M14 13.7V21"
-        stroke={tokens.colorNeutralForegroundOnBrand}
-        strokeWidth="1.7"
-        strokeLinejoin="round"
+        fill={tokens.colorBrandStroke1}
+        d="M35.463 35.666 A13.114 13.114 0 0 1 46.961 16.246 H48.886 A13.114 13.114 0 0 1 48.886 42.474 H40.987 A20.555 20.555 0 0 0 46.78 38.258 H48.886 A8.899 8.899 0 0 0 48.886 20.461 H46.961 A8.899 8.899 0 0 0 39.235 33.775 A12.177 12.177 0 0 1 35.463 35.666 Z"
       />
     </svg>
   )
