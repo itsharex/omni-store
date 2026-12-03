@@ -10,6 +10,7 @@ import { Banner } from '../components/shell/Banner'
 import { FormField } from '../components/shell/FormLayout'
 import { Input } from '@fluentui/react-components'
 import { IconChevronRight, IconKey, LogoMark } from '../components/ui/Icon'
+import { SsoProviderIcon } from '../components/ui/SsoProviderIcon'
 import { AsciiTransfer } from '../components/login/AsciiTransfer'
 import { useStyles } from './AuthForm.styles'
 
@@ -89,16 +90,37 @@ export function LoginPage() {
               {submitting ? '登录中…' : '登录'}
             </Button>
           </form>
-          {authStatus.data?.oidc_enabled && (
+          {((authStatus.data?.sso_providers && authStatus.data.sso_providers.length > 0) || authStatus.data?.oidc_enabled) && (
             <div className={css.sso}>
               <div className={css.ssoDivider} role="separator" aria-label="或使用单点登录">
                 <span>或</span>
               </div>
-              {/* 整页跳转到后端发起端点，由后端驱动 302 完成 OIDC 流程。 */}
-              <a className={css.ssoButton} href="/api/v1/auth/oidc/login">
-                <IconKey size={16} />
-                使用 SSO 登录
-              </a>
+              {authStatus.data?.sso_providers && authStatus.data.sso_providers.length > 0 ? (
+                <div className={authStatus.data.sso_providers.length >= 4 ? css.ssoGrid : css.ssoList}>
+                  {authStatus.data.sso_providers.map((provider) => {
+                    const compact = (authStatus.data?.sso_providers?.length ?? 0) >= 4
+                    return (
+                      <a
+                        key={provider.id}
+                        className={css.ssoButton}
+                        href={`/api/v1/auth/sso/${encodeURIComponent(provider.id)}/login`}
+                        aria-label={`使用 ${provider.name} 登录`}
+                        title={`使用 ${provider.name} 登录`}
+                      >
+                        <SsoProviderIcon template={provider.template} size={16} />
+                        <span className={css.ssoButtonLabel}>
+                          {compact ? provider.name : `使用 ${provider.name} 登录`}
+                        </span>
+                      </a>
+                    )
+                  })}
+                </div>
+              ) : (
+                <a className={css.ssoButton} href="/api/v1/auth/oidc/login">
+                  <IconKey size={16} />
+                  使用 SSO 登录
+                </a>
+              )}
             </div>
           )}
           <footer className={css.footer}>

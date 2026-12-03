@@ -1,5 +1,17 @@
 import { apiFetch, setCsrfToken } from './client'
 
+export interface UserSsoIdentity {
+  provider_id: string
+  provider_name: string
+  provider_type?: 'oidc' | 'oauth2'
+  provider_template?: string
+  provider_enabled: boolean
+  external_identifier?: string
+  external_email?: string
+  avatar_url?: string
+  bound_at: string
+}
+
 export interface User {
   id: number
   user_public_id: string
@@ -9,10 +21,19 @@ export interface User {
   is_disabled: boolean
   quota_bytes: number
   email?: string
-  /** 是否已绑定 SSO（OIDC）身份 */
+  avatar_url?: string
+  /** 是否已绑定 SSO（OIDC / OAuth2）身份 */
   sso_bound?: boolean
+  sso_identities?: UserSsoIdentity[]
   created_at: string
   updated_at: string
+}
+
+export interface PublicSsoProvider {
+  id: string
+  name: string
+  type: 'oidc' | 'oauth2'
+  template: string
 }
 
 export interface UserQuota {
@@ -41,6 +62,8 @@ export interface AuthStatus {
   authenticated: boolean
   /** SSO 是否启用：登录页据此展示 SSO 登录入口 */
   oidc_enabled?: boolean
+  /** 已启用的多提供商 SSO 列表 */
+  sso_providers?: PublicSsoProvider[]
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {

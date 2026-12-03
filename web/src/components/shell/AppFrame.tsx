@@ -3,7 +3,6 @@ import type { ReactElement, ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Avatar,
   Button,
   DrawerBody,
   DrawerHeader,
@@ -40,6 +39,7 @@ import {
   LogoMark,
 } from '../ui/Icon'
 import { ItemView, type MenuOption } from '../ui/Menu'
+import { UserAvatar } from '../ui/UserAvatar'
 import { useAppFrameStyles } from './AppFrame.styles'
 
 export interface AppFrameNavItem {
@@ -145,6 +145,7 @@ export function AppFrame({
         </Button>
         <UserMenu
           displayName={user.display_name}
+          avatarUrl={user.avatar_url}
           showAdminEntry={user.role === 'super_admin'}
           compact
           header
@@ -159,7 +160,7 @@ export function AppFrame({
           data-compact={compact ? '' : undefined}
           aria-label={compact ? 'OmniStore' : undefined}
         >
-          <LogoMark size={30} />
+          <LogoMark size={compact ? 24 : 30} />
           {compact ? null : <span className={css.brandName}>OmniStore</span>}
         </Link>
         <nav className={css.nav} aria-label="主导航">
@@ -192,6 +193,7 @@ export function AppFrame({
         <div className={css.sidebarSpacer} />
         <UserMenu
           displayName={user.display_name}
+          avatarUrl={user.avatar_url}
           showAdminEntry={user.role === 'super_admin'}
           compact={compact}
           onLogout={onLogout}
@@ -309,12 +311,14 @@ function AppFrameLoading() {
 // 侧栏底部账号菜单：桌面显示完整账号，窄屏收为底部导航末端的一个图标。
 function UserMenu({
   displayName,
+  avatarUrl,
   showAdminEntry,
   compact,
   header = false,
   onLogout,
 }: {
   displayName: string
+  avatarUrl?: string
   /** super_admin 才有；系统设置已从侧栏移到这里。 */
   showAdminEntry: boolean
   /** 窄栏态：只留头像，文字与箭头不渲染。 */
@@ -356,7 +360,7 @@ function UserMenu({
               className={css.mobileAvatarButton}
               aria-label={`账号菜单：${displayName}`}
             >
-              <Avatar name={displayName} initials={displayName.slice(0, 1)} size={32} color="brand" />
+              <UserAvatar displayName={displayName} avatarUrl={avatarUrl} size={32} />
             </Button>
           ) : (
             /*
@@ -370,7 +374,7 @@ function UserMenu({
               aria-label={`账号菜单：${displayName}`}
             >
               <span className={css.userRow} data-compact={compact ? '' : undefined}>
-                <Avatar name={displayName} initials={displayName.slice(0, 1)} size={32} color="brand" />
+                <UserAvatar displayName={displayName} avatarUrl={avatarUrl} size={32} />
                 {compact ? null : (
                   <>
                     <span className={css.userStack}>

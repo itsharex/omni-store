@@ -23,7 +23,62 @@ export const useSectionStyles = makeStyles({
     'outline': `${tokens.strokeWidthThick} solid ${tokens.colorStrokeFocus2}`,
     'outlineOffset': '2px',
   },
-  }
+  },
+  'userIdentity': {
+    'display': 'inline-flex',
+    'alignItems': 'center',
+    'columnGap': tokens.spacingHorizontalS,
+    'minWidth': '0px',
+  },
+  'ssoTags': {
+    'display': 'flex',
+    'alignItems': 'center',
+    'flexWrap': 'wrap',
+    'rowGap': tokens.spacingVerticalXXS,
+    'columnGap': tokens.spacingHorizontalXS,
+  },
+  'ssoMuted': {
+    'color': tokens.colorNeutralForeground3,
+  },
+  'ssoModalList': {
+    'display': 'flex',
+    'flexDirection': 'column',
+  },
+  'ssoModalRow': {
+    'display': 'flex',
+    'alignItems': 'center',
+    'justifyContent': 'space-between',
+    'columnGap': tokens.spacingHorizontalM,
+    ...shorthands.padding(tokens.spacingVerticalS, '0px'),
+    'borderBottomWidth': tokens.strokeWidthThin,
+    'borderBottomStyle': 'solid',
+    'borderBottomColor': tokens.colorNeutralStroke2,
+    '&:last-child': {
+      ...shorthands.borderBottom('none'),
+    },
+  },
+  'ssoModalIdentity': {
+    'display': 'flex',
+    'alignItems': 'center',
+    'columnGap': tokens.spacingHorizontalS,
+    'minWidth': '0px',
+  },
+  'ssoModalCopy': {
+    'display': 'flex',
+    'flexDirection': 'column',
+    'rowGap': '2px',
+    'minWidth': '0px',
+  },
+  'ssoModalName': {
+    'fontSize': tokens.fontSizeBase300,
+    'fontWeight': tokens.fontWeightSemibold,
+    'color': tokens.colorNeutralForeground1,
+  },
+  'ssoModalExt': {
+    'fontSize': tokens.fontSizeBase200,
+    'color': tokens.colorNeutralForeground2,
+    'overflowWrap': 'anywhere',
+  },
 })
 
 export function useStyles() {

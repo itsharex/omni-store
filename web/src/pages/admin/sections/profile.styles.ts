@@ -480,7 +480,80 @@ export const useSectionStyles = makeStyles({
   '& input': {
     'fontFamily': 'var(--fontFamilyMonospace)',
   },
-  }
+  },
+  'ssoBindingList': {
+    'display': 'flex',
+    'flexDirection': 'column',
+    ...shorthands.padding('8px', '12px'),
+  },
+  'ssoBindingRow': {
+    'display': 'grid',
+    'gridTemplateColumns': '32px minmax(0, 1fr) auto',
+    'alignItems': 'center',
+    'columnGap': tokens.spacingHorizontalM,
+    'rowGap': tokens.spacingVerticalXS,
+    'minHeight': '56px',
+    ...shorthands.padding('10px', '12px'),
+    'borderBottomWidth': tokens.strokeWidthThin,
+    'borderBottomStyle': 'solid',
+    'borderBottomColor': tokens.colorNeutralStroke2,
+    '&:last-child': {
+      ...shorthands.borderBottom('none'),
+    },
+    [media.xs]: {
+      'gridTemplateColumns': '32px minmax(0, 1fr)',
+    },
+  },
+  'ssoBindingGlyph': {
+    'display': 'grid',
+    'placeItems': 'center',
+    'width': tokens.spacingHorizontalXXXL,
+    'height': tokens.spacingHorizontalXXXL,
+    'flexShrink': 0,
+    ...shorthands.borderRadius(tokens.borderRadiusMedium),
+    'backgroundColor': tokens.colorNeutralBackground3,
+    'color': tokens.colorNeutralForeground2,
+  },
+  'ssoBindingCopy': {
+    'display': 'flex',
+    'flexDirection': 'column',
+    'rowGap': '2px',
+    'minWidth': '0px',
+  },
+  'ssoBindingTitleRow': {
+    'display': 'flex',
+    'alignItems': 'center',
+    'flexWrap': 'wrap',
+    'columnGap': tokens.spacingHorizontalS,
+    'rowGap': '2px',
+  },
+  'ssoBindingTitle': {
+    'color': tokens.colorNeutralForeground1,
+    'fontSize': tokens.fontSizeBase300,
+    'fontWeight': tokens.fontWeightSemibold,
+    'lineHeight': tokens.lineHeightBase300,
+  },
+  'ssoBindingMeta': {
+    'display': 'inline-flex',
+    'alignItems': 'center',
+    'flexWrap': 'wrap',
+    'columnGap': tokens.spacingHorizontalS,
+    'rowGap': '2px',
+    'fontSize': tokens.fontSizeBase200,
+    'lineHeight': tokens.lineHeightBase200,
+    'color': tokens.colorNeutralForeground2,
+    'overflowWrap': 'anywhere',
+  },
+  'ssoBindingActions': {
+    'display': 'flex',
+    'alignItems': 'center',
+    'justifyContent': 'flex-end',
+    'flexShrink': 0,
+    [media.xs]: {
+      'gridColumn': '2',
+      'justifyContent': 'flex-start',
+    },
+  },
 })
 
 export function useStyles() {

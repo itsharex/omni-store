@@ -4,8 +4,8 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiRequestError } from '../../../api/client'
 import { adminListSources, changePassword, updateProfile } from '../../../api/admin'
-import { fetchMe } from '../../../api/auth'
-import { unbindMySso } from '../../../api/sso'
+import { fetchMe, type UserSsoIdentity } from '../../../api/auth'
+import { fetchMySsoIdentities, SSO_ERROR_MESSAGES, unbindMySsoIdentity } from '../../../api/sso'
 import { fetchTokenStatus, resetToken } from '../../../api/imagebed'
 import { fetchS3Credentials } from '../../../api/s3'
 import { Input, mergeClasses } from '@fluentui/react-components'
@@ -13,6 +13,8 @@ import { Badge } from '../../../components/ui/Badge'
 import { Button } from '../../../components/ui/Button'
 import { DialogWrap } from '../../../components/ui/Dialog'
 import { Menu } from '../../../components/ui/Menu'
+import { SsoProviderIcon } from '../../../components/ui/SsoProviderIcon'
+import { UserAvatar } from '../../../components/ui/UserAvatar'
 import { Banner } from '../../../components/shell/Banner'
 import { FormField } from '../../../components/shell/FormLayout'
 import { toastError, toastSuccess } from '../../../components/ui/Toast'
@@ -57,6 +59,15 @@ const credentialViews = [
 
 type CredentialView = typeof credentialViews[number]['key']
 
+interface SsoBindingRow {
+  providerId: string
+  providerName: string
+  providerType: 'oidc' | 'oauth2'
+  providerTemplate: string
+  providerEnabled: boolean
+  identity?: UserSsoIdentity
+}
+
 type AccountModalKind = 'none' | 'profile' | 'password' | 'unbindSso'
 
 interface AccountModalState {
@@ -65,10 +76,11 @@ interface AccountModalState {
   oldPwd: string
   newPwd: string
   message: string
+  unbindTarget: SsoBindingRow | null
 }
 
 type AccountModalAction =
-  | { type: 'open'; modal: Exclude<AccountModalKind, 'none'> }
+  | { type: 'open'; modal: Exclude<AccountModalKind, 'none'>; unbindTarget?: SsoBindingRow | null }
   | { type: 'close' }
   | { type: 'setField'; field: 'displayName' | 'oldPwd' | 'newPwd' | 'message'; value: string }
 
@@ -78,12 +90,13 @@ const initialAccountModalState: AccountModalState = {
   oldPwd: '',
   newPwd: '',
   message: '',
+  unbindTarget: null,
 }
 
 function accountModalReducer(state: AccountModalState, action: AccountModalAction): AccountModalState {
   switch (action.type) {
     case 'open':
-      return { ...initialAccountModalState, modal: action.modal }
+      return { ...initialAccountModalState, modal: action.modal, unbindTarget: action.unbindTarget ?? null }
     case 'close':
       return initialAccountModalState
     case 'setField':
@@ -95,9 +108,10 @@ export function ProfileSection() {
   const css = useStyles()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
-  const search = useSearch({ strict: false }) as { sso_bound?: string }
-  const ssoBoundToastShown = useRef(false)
+  const search = useSearch({ strict: false }) as { sso_bound?: string; sso_error?: string }
+  const ssoCallbackToastShown = useRef('')
   const me = useQuery({ queryKey: ['me'], queryFn: fetchMe, retry: false })
+  const mySso = useQuery({ queryKey: ['my-sso-identities'], queryFn: fetchMySsoIdentities, retry: false })
   const isAdmin = me.data?.role === 'super_admin'
   const tokens = useQuery({ queryKey: ['token-status'], queryFn: fetchTokenStatus })
   const s3Credentials = useQuery({ queryKey: ['s3-credentials'], queryFn: fetchS3Credentials })
@@ -107,14 +121,20 @@ export function ProfileSection() {
   const [newTokens, setNewTokens] = useState<Record<string, string>>({})
   const [credentialView, setCredentialView] = useState<CredentialView | null>(null)
 
-  // 绑定流程从 IdP 回跳后带 ?sso_bound=1 落地，提示一次并清掉参数。
+  // 绑定流程从 IdP 回跳后带 ?sso_bound=1 或 ?sso_error=<code> 落地，提示一次并清掉参数。
   useEffect(() => {
-    if (search.sso_bound === '1' && !ssoBoundToastShown.current) {
-      ssoBoundToastShown.current = true
-      toastSuccess('SSO 身份绑定成功，下次可直接使用 SSO 登录。')
-      void navigate({ to: '/app/settings', search: { section: 'profile' }, replace: true })
+    const key = search.sso_bound === '1' ? 'bound' : search.sso_error ? `err:${search.sso_error}` : ''
+    if (!key || ssoCallbackToastShown.current === key) return
+    ssoCallbackToastShown.current = key
+    if (search.sso_bound === '1') {
+      toastSuccess('SSO 身份绑定成功，下次可直接使用该提供商登录。')
+      void queryClient.invalidateQueries({ queryKey: ['me'] })
+      void queryClient.invalidateQueries({ queryKey: ['my-sso-identities'] })
+    } else if (search.sso_error) {
+      toastError(SSO_ERROR_MESSAGES[search.sso_error] ?? 'SSO 绑定失败，请重试。')
     }
-  }, [search.sso_bound, navigate])
+    void navigate({ to: '/app/settings', search: { section: 'profile' }, replace: true })
+  }, [search.sso_bound, search.sso_error, navigate, queryClient])
 
   const profileMut = useMutation({
     mutationFn: updateProfile,
@@ -146,11 +166,16 @@ export function ProfileSection() {
   })
 
   const unbindSsoMut = useMutation({
-    mutationFn: (password: string) => unbindMySso(password),
+    mutationFn: ({ providerId, password }: { providerId: string; password?: string }) =>
+      unbindMySsoIdentity(providerId, password),
     onSuccess: async () => {
+      const targetName = accountModal.unbindTarget?.providerName ?? 'SSO'
       dispatchAccountModal({ type: 'close' })
-      await queryClient.invalidateQueries({ queryKey: ['me'] })
-      toastSuccess('已解除 SSO 绑定。')
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['me'] }),
+        queryClient.invalidateQueries({ queryKey: ['my-sso-identities'] }),
+      ])
+      toastSuccess(`已解除「${targetName}」绑定。`)
     },
     onError: (err) => dispatchAccountModal({
       type: 'setField',
@@ -209,6 +234,41 @@ export function ProfileSection() {
 
   const visibleCredentialViews = credentialViews.filter((view) => !view.adminOnly || isAdmin)
 
+  const ssoRows: SsoBindingRow[] = (() => {
+    const data = mySso.data
+    if (!data) return []
+    const byId = new Map<string, UserSsoIdentity>()
+    for (const identity of data.identities) {
+      byId.set(identity.provider_id, identity)
+    }
+    const rows: SsoBindingRow[] = data.providers.map((provider) => ({
+      providerId: provider.id,
+      providerName: provider.name,
+      providerType: provider.type,
+      providerTemplate: provider.template,
+      providerEnabled: true,
+      identity: byId.get(provider.id),
+    }))
+    // 保留已绑定但当前在后台被停用的提供商，方便用户查看与解绑。
+    const seen = new Set(rows.map((r) => r.providerId))
+    for (const identity of data.identities) {
+      if (seen.has(identity.provider_id)) continue
+      rows.push({
+        providerId: identity.provider_id,
+        providerName: identity.provider_name || identity.provider_id,
+        providerType: identity.provider_type ?? 'oidc',
+        providerTemplate: identity.provider_template ?? 'custom',
+        providerEnabled: identity.provider_enabled,
+        identity,
+      })
+    }
+    return rows
+  })()
+
+  const boundSsoCount = mySso.data?.identities.length ?? (me.data?.sso_bound ? 1 : 0)
+  const hasLocalPassword = mySso.data?.has_password ?? true
+  const cannotUnbindLastSso = !hasLocalPassword && boundSsoCount <= 1
+
   function closeCredentialModal() {
     const previous = credentialView
     setCredentialView(null)
@@ -221,9 +281,12 @@ export function ProfileSection() {
     <div className={css.profilePage}>
       <section className={css.accountPanel}>
         <div className={css.accountIdentity}>
-          <span className={css.accountAvatar} aria-hidden="true">
-            {(me.data?.display_name || me.data?.username || 'U').slice(0, 1).toUpperCase()}
-          </span>
+          <UserAvatar
+            displayName={me.data?.display_name || me.data?.username || 'U'}
+            avatarUrl={me.data?.avatar_url}
+            size={56}
+            shape="square"
+          />
           <div className={css.accountCopy}>
             <span className={css.eyebrow}>个人账户</span>
             <h2 className={css.accountName}>
@@ -231,12 +294,21 @@ export function ProfileSection() {
             </h2>
             <p className={css.accountMeta}>
               <span>@{me.data?.username ?? '-'}</span>
-              <span className={css.metaDivider} aria-hidden="true" />
-              <span>用户名不可修改</span>
-              {me.data?.sso_bound && (
+              {me.data?.email ? (
                 <>
                   <span className={css.metaDivider} aria-hidden="true" />
-                  <span><Badge color="green">SSO 已绑定</Badge></span>
+                  <span>{me.data.email}</span>
+                </>
+              ) : (
+                <>
+                  <span className={css.metaDivider} aria-hidden="true" />
+                  <span>用户名不可修改</span>
+                </>
+              )}
+              {boundSsoCount > 0 && (
+                <>
+                  <span className={css.metaDivider} aria-hidden="true" />
+                  <span><Badge color="green">已绑定 {boundSsoCount} 个 SSO</Badge></span>
                 </>
               )}
             </p>
@@ -261,53 +333,119 @@ export function ProfileSection() {
                 icon: <IconKey size={15} />,
                 onSelect: () => dispatchAccountModal({ type: 'open', modal: 'password' }),
               },
-              me.data?.sso_bound
-                ? {
-                    id: 'unbind-sso',
-                    label: '解除 SSO 绑定',
-                    icon: <IconLink size={15} />,
-                    danger: true,
-                    dividerBefore: true,
-                    onSelect: () => dispatchAccountModal({ type: 'open', modal: 'unbindSso' }),
-                  }
-                : {
-                    id: 'bind-sso',
-                    label: '绑定 SSO 身份',
-                    icon: <IconLink size={15} />,
-                    onSelect: () => { window.location.assign('/api/v1/auth/oidc/login?mode=bind') },
-                  },
             ]}
           />
         </div>
       </section>
 
+      {ssoRows.length > 0 ? (
+        <SectionCard
+          icon={<IconKey size={18} />}
+          tone="brand"
+          title="单点登录绑定"
+          hint={`已绑定 ${boundSsoCount} / ${ssoRows.length}`}
+          bodyPadding="none"
+        >
+          <div className={css.ssoBindingList}>
+            {ssoRows.map((row) => {
+              const bound = Boolean(row.identity)
+              const extLabel = row.identity?.external_identifier || row.identity?.external_email
+              return (
+                <div key={row.providerId} className={css.ssoBindingRow}>
+                  <span className={css.ssoBindingGlyph} aria-hidden="true">
+                    <SsoProviderIcon template={row.providerTemplate} size={16} />
+                  </span>
+                  <div className={css.ssoBindingCopy}>
+                    <div className={css.ssoBindingTitleRow}>
+                      <span className={css.ssoBindingTitle}>{row.providerName}</span>
+                      <Badge color={row.providerType === 'oidc' ? 'blue' : 'gray'}>
+                        {row.providerType === 'oidc' ? 'OIDC' : 'OAuth2'}
+                      </Badge>
+                      {!row.providerEnabled ? <Badge color="gray">已停用</Badge> : null}
+                    </div>
+                    <div className={css.ssoBindingMeta}>
+                      {bound ? (
+                        <>
+                          <span className={css.statusBadge}>
+                            <i className={css.statusDotSmall} />
+                            已绑定
+                          </span>
+                          {extLabel ? <span>{extLabel}</span> : null}
+                        </>
+                      ) : (
+                        <span className={css.statusBadgeMuted}>未绑定</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className={css.ssoBindingActions}>
+                    {bound ? (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        disabled={cannotUnbindLastSso}
+                        title={cannotUnbindLastSso ? '当前账号未设置本地密码，不能解绑最后一个 SSO 身份' : undefined}
+                        onClick={() => dispatchAccountModal({ type: 'open', modal: 'unbindSso', unbindTarget: row })}
+                      >
+                        解除绑定
+                      </Button>
+                    ) : row.providerEnabled ? (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        onClick={() => {
+                          window.location.assign(`/api/v1/auth/sso/${encodeURIComponent(row.providerId)}/login?mode=bind`)
+                        }}
+                      >
+                        绑定
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </SectionCard>
+      ) : null}
+
       {/* 解除 SSO 绑定确认 */}
       <DialogWrap
         open={accountModal.modal === 'unbindSso'}
         onOpenChange={(o) => { if (!o) dispatchAccountModal({ type: 'close' }) }}
-        title="解除 SSO 绑定"
-        description="解除后该 IdP 身份将无法再登录本站；重新登录后可再次绑定。"
+        title={`解除「${accountModal.unbindTarget?.providerName ?? 'SSO'}」绑定`}
+        description="解除后将无法通过该外部身份登录本站；之后可随时重新绑定。"
         footer={
           <>
             <Button variant="ghost" onClick={() => dispatchAccountModal({ type: 'close' })}>取消</Button>
             <Button
               variant="danger"
-              onClick={() => unbindSsoMut.mutate(accountModal.oldPwd)}
-              disabled={unbindSsoMut.isPending || !accountModal.oldPwd}
+              onClick={() => {
+                if (!accountModal.unbindTarget) return
+                unbindSsoMut.mutate({
+                  providerId: accountModal.unbindTarget.providerId,
+                  password: hasLocalPassword ? accountModal.oldPwd : undefined,
+                })
+              }}
+              disabled={unbindSsoMut.isPending || (hasLocalPassword && !accountModal.oldPwd)}
             >
               {unbindSsoMut.isPending ? '解除中…' : '解除绑定'}
             </Button>
           </>
         }
       >
-        <FormField label="当前密码" required info="为防止账号被冒用，解除绑定需确认当前登录密码。">
-          <Input
-            type="password"
-            value={accountModal.oldPwd}
-            onChange={(e) => dispatchAccountModal({ type: 'setField', field: 'oldPwd', value: e.target.value })}
-            autoFocus
-          />
-        </FormField>
+        {hasLocalPassword ? (
+          <FormField label="当前密码" required info="为防止账号被冒用，解除绑定需确认当前登录密码。">
+            <Input
+              type="password"
+              value={accountModal.oldPwd}
+              onChange={(e) => dispatchAccountModal({ type: 'setField', field: 'oldPwd', value: e.target.value })}
+              autoFocus
+            />
+          </FormField>
+        ) : (
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--colorNeutralForeground2)' }}>
+            解除后你仍可通过已绑定的其他单点登录方式访问当前账号。
+          </p>
+        )}
         {accountModal.message ? <Banner intent="error">{accountModal.message}</Banner> : null}
       </DialogWrap>
 

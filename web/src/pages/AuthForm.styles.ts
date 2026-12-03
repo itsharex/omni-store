@@ -132,13 +132,27 @@ export const useStyles = makeStyles({
   sso: {
     display: 'flex',
     flexDirection: 'column',
-    gap: tokens.spacingVerticalM,
+    rowGap: tokens.spacingVerticalM,
     marginTop: tokens.spacingVerticalL,
+  },
+  ssoList: {
+    display: 'flex',
+    flexDirection: 'column',
+    rowGap: tokens.spacingVerticalS,
+  },
+  ssoGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+    rowGap: tokens.spacingVerticalS,
+    columnGap: tokens.spacingHorizontalS,
+    [media.xs]: {
+      gridTemplateColumns: 'minmax(0, 1fr)',
+    },
   },
   ssoDivider: {
     'display': 'flex',
     'alignItems': 'center',
-    'gap': tokens.spacingHorizontalS,
+    'columnGap': tokens.spacingHorizontalS,
     'color': tokens.colorNeutralForeground3,
     'fontSize': tokens.fontSizeBase200,
     '&::before, &::after': {
@@ -152,9 +166,10 @@ export const useStyles = makeStyles({
     'display': 'flex',
     'alignItems': 'center',
     'justifyContent': 'center',
-    ...shorthands.gap(tokens.spacingHorizontalS),
+    'columnGap': tokens.spacingHorizontalS,
     'width': '100%',
-    ...shorthands.padding(tokens.spacingVerticalSNudge, tokens.spacingHorizontalL),
+    'minWidth': '0px',
+    ...shorthands.padding(tokens.spacingVerticalSNudge, tokens.spacingHorizontalM),
     'boxSizing': 'border-box',
     'backgroundColor': tokens.colorNeutralBackground1,
     ...shorthands.border(tokens.strokeWidthThin, 'solid', tokens.colorNeutralStroke1),
@@ -171,6 +186,11 @@ export const useStyles = makeStyles({
       backgroundColor: tokens.colorNeutralBackground1Pressed,
       ...shorthands.borderColor(tokens.colorNeutralStroke1Pressed),
     },
+  },
+  ssoButtonLabel: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   footer: {
     'display': 'flex',
