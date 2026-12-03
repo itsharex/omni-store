@@ -1,0 +1,241 @@
+package sso
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/omni-store/omnistore/internal/db"
+)
+
+func openTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "omnistore.db")
+	conn, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return NewStore(conn), dbPath
+}
+
+func TestProviderValidationAndFilter(t *testing.T) {
+	p := &Provider{
+		ID:               "github",
+		Name:             "GitHub",
+		Type:             TypeOAuth2,
+		Template:         "github",
+		Enabled:          true,
+		ClientID:         "cid",
+		ClientSecret:     "sec",
+		AuthURL:          "https://github.com/login/oauth/authorize",
+		TokenURL:         "https://github.com/login/oauth/access_token",
+		UserInfoURL:      "https://api.github.com/user",
+		Scopes:           []string{"read:user", "user:email"},
+		IdentifierField:  "login",
+		IdentifierFilter: `^(alice|bob)$`,
+	}
+	if err := p.Validate(false); err != nil {
+		t.Fatalf("valid oauth2 provider rejected: %v", err)
+	}
+	if ok, err := p.CheckIdentifierFilter("alice"); err != nil || !ok {
+		t.Fatalf("expected alice allowed, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := p.CheckIdentifierFilter("charlie"); err != nil || ok {
+		t.Fatalf("expected charlie denied, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := p.CheckIdentifierFilter(""); err != nil || ok {
+		t.Fatalf("expected empty identifier denied when filter active, got ok=%v err=%v", ok, err)
+	}
+
+	// Bad slug & bad regex & bad avatar URL.
+	badID := *p
+	badID.ID = "Bad_Slug!"
+	if err := badID.Validate(false); err == nil {
+		t.Fatal("expected invalid ID error")
+	}
+	badRegex := *p
+	badRegex.IdentifierFilter = "[invalid"
+	if err := badRegex.Validate(false); err == nil {
+		t.Fatal("expected invalid regex error")
+	}
+	if got := SanitizeAvatarURL("javascript:alert(1)"); got != "" {
+		t.Fatalf("expected javascript avatar rejected, got %q", got)
+	}
+	if got := SanitizeAvatarURL("https://avatars.githubusercontent.com/u/1?v=4"); got == "" {
+		t.Fatal("expected valid https avatar accepted")
+	}
+}
+
+func TestExtractClaimStringFlatNestedAndNumeric(t *testing.T) {
+	raw := map[string]any{
+		"id":    json.Number("123456"),
+		"login": "octocat",
+		"profile": map[string]any{
+			"avatar": "https://cdn.example.com/a.png",
+		},
+		"https://custom.ns/role": "member",
+	}
+	if got := extractClaimString(raw, "id"); got != "123456" {
+		t.Fatalf("numeric id=%q want 123456", got)
+	}
+	if got := extractClaimString(raw, "profile.avatar"); got != "https://cdn.example.com/a.png" {
+		t.Fatalf("nested avatar=%q", got)
+	}
+	if got := extractClaimString(raw, "https://custom.ns/role"); got != "member" {
+		t.Fatalf("namespaced key=%q want member", got)
+	}
+}
+
+func TestOAuth2ClientExchangeAndProbe(t *testing.T) {
+	var seenUserAgent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authorize":
+			w.WriteHeader(http.StatusOK)
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "gho_test_token",
+				"token_type":   "Bearer",
+			})
+		case "/user":
+			seenUserAgent = r.Header.Get("User-Agent")
+			if r.Header.Get("Authorization") != "Bearer gho_test_token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         987654,
+				"login":      "octocat",
+				"name":       "The Octocat",
+				"email":      "octo@github.com",
+				"avatar_url": "https://avatars.githubusercontent.com/u/987654",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Provider{
+		ID:               "github",
+		Name:             "GitHub",
+		Type:             TypeOAuth2,
+		Template:         "github",
+		Enabled:          true,
+		ClientID:         "gh-cid",
+		ClientSecret:     "gh-sec",
+		AuthURL:          srv.URL + "/authorize",
+		TokenURL:         srv.URL + "/token",
+		UserInfoURL:      srv.URL + "/user",
+		Scopes:           []string{"read:user", "user:email"},
+		IdentifierField:  "login",
+		DisplayNameField: "name",
+		EmailField:       "email",
+		AvatarField:      "avatar_url",
+	}
+
+	probe := Probe(context.Background(), p)
+	if !probe.OK {
+		t.Fatalf("expected oauth2 probe ok, got %+v", probe)
+	}
+
+	client, err := NewClient(context.Background(), p)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	claims, err := client.Exchange(context.Background(), "code-1", "http://example.test/api/v1/auth/sso/github/callback", "")
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if seenUserAgent != httpUserAgentName {
+		t.Fatalf("User-Agent=%q want %q", seenUserAgent, httpUserAgentName)
+	}
+	if claims.Subject != "987654" || claims.Identifier != "octocat" || claims.DisplayName != "The Octocat" ||
+		claims.Email != "octo@github.com" || claims.AvatarURL != "https://avatars.githubusercontent.com/u/987654" {
+		t.Fatalf("unexpected oauth2 claims: %+v", claims)
+	}
+}
+
+func TestStoreCRUDAndLegacyMigration(t *testing.T) {
+	store, _ := openTestStore(t)
+
+	// 写入模拟 2.1.0 存量 system_settings['oidc_config'] 与已绑定用户。
+	if _, err := store.db.Exec(`INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))`,
+		legacyOIDCSettingKey,
+		`{"enabled":true,"issuer":"https://casdoor.local","client_id":"cid-1","client_secret":"sec-1","scopes":["openid","profile"],"auto_link_username":true,"auto_create_users":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO users
+  (id, user_public_id, username, display_name, password_hash, role, is_disabled, email, oidc_iss, oidc_sub, created_at, updated_at)
+  VALUES (1, 'pub-1', 'alice', 'Alice', '', 'user', 0, 'alice@example.com', 'https://casdoor.local', 'sub-alice', datetime('now'), datetime('now'))`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.MigrateLegacyIfNeeded(); err != nil {
+		t.Fatalf("MigrateLegacyIfNeeded: %v", err)
+	}
+
+	migrated, err := store.Get(LegacyDefaultProviderID)
+	if err != nil {
+		t.Fatalf("migrated provider missing: %v", err)
+	}
+	if !migrated.Enabled || migrated.Issuer != "https://casdoor.local" || migrated.ClientSecret != "sec-1" || !migrated.AutoCreateUsers {
+		t.Fatalf("unexpected migrated provider: %+v", migrated)
+	}
+
+	counts, err := store.BoundCounts()
+	if err != nil || counts[LegacyDefaultProviderID] != 1 {
+		t.Fatalf("expected 1 migrated user binding, got counts=%v err=%v", counts, err)
+	}
+
+	// 再新增一个 OAuth2 提供商并更新（留空密钥应保留原值）。
+	created, err := store.Create(&Provider{
+		ID:              "github",
+		Name:            "GitHub",
+		Type:            TypeOAuth2,
+		Template:        "github",
+		Enabled:         true,
+		ClientID:        "gh-id",
+		ClientSecret:    "gh-secret",
+		AuthURL:         "https://github.com/login/oauth/authorize",
+		TokenURL:        "https://github.com/login/oauth/access_token",
+		UserInfoURL:     "https://api.github.com/user",
+		IdentifierField: "login",
+	})
+	if err != nil {
+		t.Fatalf("Create github: %v", err)
+	}
+	updated, err := store.Update(created.ID, &Provider{
+		Name:            "GitHub Enterprise",
+		Type:            TypeOAuth2,
+		Template:        "github",
+		Enabled:         true,
+		ClientID:        "gh-id",
+		ClientSecret:    "", // keep existing
+		AuthURL:         "https://github.com/login/oauth/authorize",
+		TokenURL:        "https://github.com/login/oauth/access_token",
+		UserInfoURL:     "https://api.github.com/user",
+		IdentifierField: "login",
+	})
+	if err != nil || updated.ClientSecret != "gh-secret" || updated.Name != "GitHub Enterprise" {
+		t.Fatalf("Update failed: %+v err=%v", updated, err)
+	}
+
+	// 删除 default-oidc 后，重复运行 MigrateLegacyIfNeeded 不得复活。
+	if err := store.Delete(LegacyDefaultProviderID); err != nil {
+		t.Fatalf("Delete legacy: %v", err)
+	}
+	if err := store.MigrateLegacyIfNeeded(); err != nil {
+		t.Fatalf("second MigrateLegacyIfNeeded: %v", err)
+	}
+	if _, err := store.Get(LegacyDefaultProviderID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted legacy provider resurrected: err=%v", err)
+	}
+}

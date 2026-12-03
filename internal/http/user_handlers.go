@@ -38,12 +38,25 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, CodeInternalError, "查询用户失败", nil)
 		return
 	}
+	userIDs := make([]int64, 0, len(list))
+	for _, user := range list {
+		userIDs = append(userIDs, user.ID)
+	}
+	identitiesByUser, err := s.users.ListSSOIdentitiesByUsers(userIDs)
+	if err != nil {
+		WriteError(w, r, CodeInternalError, "查询用户 SSO 绑定失败", nil)
+		return
+	}
 	type adminUserView struct {
 		*models.User
 		UsageBytes int64 `json:"usage_bytes"`
 	}
 	views := make([]adminUserView, 0, len(list))
 	for _, user := range list {
+		if ids := identitiesByUser[user.ID]; len(ids) > 0 {
+			user.SSOIdentities = ids
+			user.SSOBound = true
+		}
 		usage, err := s.files.UserUsage(user.ID)
 		if err != nil {
 			WriteError(w, r, CodeInternalError, "查询用户用量失败", nil)

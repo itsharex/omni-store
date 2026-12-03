@@ -178,3 +178,80 @@ CREATE UNIQUE INDEX idx_users_oidc ON users(oidc_iss, oidc_sub) WHERE oidc_sub !
 		t.Fatalf("repeat Migrate() lost active session: count=%d err=%v", activeSessions, err)
 	}
 }
+
+func TestMigrateV21SSOTablesAndConstraints(t *testing.T) {
+	conn, err := Open(filepath.Join(t.TempDir(), "omnistore.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer conn.Close()
+
+	if err := VerifySchema(conn); err != nil {
+		t.Fatalf("VerifySchema: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := conn.ExecContext(ctx, `INSERT INTO users
+  (id, user_public_id, username, display_name, password_hash, role, is_disabled, created_at, updated_at)
+  VALUES
+  (1, 'pub-u1', 'alice', 'Alice', 'h', 'user', 0, datetime('now'), datetime('now')),
+  (2, 'pub-u2', 'bob', 'Bob', 'h', 'user', 0, datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	// 新列 avatar_url 默认空串。
+	var avatarURL string
+	if err := conn.QueryRowContext(ctx, `SELECT avatar_url FROM users WHERE id = 1`).Scan(&avatarURL); err != nil || avatarURL != "" {
+		t.Fatalf("avatar_url=%q err=%v want empty", avatarURL, err)
+	}
+
+	// 创建两个 SSO 提供商。
+	for _, p := range []struct {
+		id, name, typ string
+	}{
+		{"github", "GitHub", "oauth2"},
+		{"casdoor", "Casdoor", "oidc"},
+	} {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO sso_providers
+    (id, name, type, template, enabled, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 1, datetime('now'), datetime('now'))`, p.id, p.name, p.typ, p.id); err != nil {
+			t.Fatalf("insert provider %s: %v", p.id, err)
+		}
+	}
+
+	// 单用户可同时绑定多个不同提供商。
+	if _, err := conn.ExecContext(ctx, `INSERT INTO user_sso_identities
+  (user_id, provider_id, subject, external_identifier, created_at, updated_at)
+  VALUES
+  (1, 'github', 'gh-100', 'alice-gh', datetime('now'), datetime('now')),
+  (1, 'casdoor', 'cd-200', 'alice', datetime('now'), datetime('now'))`); err != nil {
+		t.Fatalf("multi-provider bind for same user failed: %v", err)
+	}
+
+	// 同一提供商的同一外部主体不可绑定给第二个用户。
+	if _, err := conn.ExecContext(ctx, `INSERT INTO user_sso_identities
+  (user_id, provider_id, subject, external_identifier, created_at, updated_at)
+  VALUES (2, 'github', 'gh-100', 'alice-gh', datetime('now'), datetime('now'))`); err == nil {
+		t.Fatal("duplicate (provider_id, subject) should fail")
+	} else if !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 同一用户在同一提供商下不可重复绑定第二个外部账号。
+	if _, err := conn.ExecContext(ctx, `INSERT INTO user_sso_identities
+  (user_id, provider_id, subject, external_identifier, created_at, updated_at)
+  VALUES (1, 'github', 'gh-999', 'alice-alt', datetime('now'), datetime('now'))`); err == nil {
+		t.Fatal("duplicate (user_id, provider_id) should fail")
+	} else if !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// 删除提供商级联清理绑定。
+	if _, err := conn.ExecContext(ctx, `DELETE FROM sso_providers WHERE id = 'github'`); err != nil {
+		t.Fatalf("delete provider: %v", err)
+	}
+	var remaining int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sso_identities WHERE user_id = 1`).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("remaining identities=%d err=%v want 1", remaining, err)
+	}
+}

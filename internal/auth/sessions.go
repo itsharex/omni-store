@@ -114,16 +114,19 @@ func (s *Sessions) Validate(sessionID string) (*models.User, *models.Session, er
 	row := s.readDB().QueryRow(`SELECT
     s.user_id, s.expires_at, s.last_seen_at,
     u.id, u.user_public_id, u.username, u.display_name, u.role, u.is_disabled,
-    u.email, u.oidc_iss, u.oidc_sub, u.created_at, u.updated_at
+    u.email, u.avatar_url, u.oidc_iss, u.oidc_sub,
+    EXISTS(SELECT 1 FROM user_sso_identities usi WHERE usi.user_id = u.id),
+    u.created_at, u.updated_at
   FROM sessions s JOIN users u ON u.id = s.user_id
   WHERE s.session_id = ?`, sessionHash)
 
 	var sess models.Session
 	var u models.User
+	var hasMultiSSO bool
 	err := row.Scan(
 		&sess.UserID, &sess.ExpiresAt, &sess.LastSeenAt,
 		&u.ID, &u.UserPublicID, &u.Username, &u.DisplayName, &u.Role, &u.IsDisabled,
-		&u.Email, &u.OIDCIssuer, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt,
+		&u.Email, &u.AvatarURL, &u.OIDCIssuer, &u.OIDCSubject, &hasMultiSSO, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, ErrSessionInvalid
@@ -137,7 +140,7 @@ func (s *Sessions) Validate(sessionID string) (*models.User, *models.Session, er
 	}
 	// 内存中保留原始 sessionID 供 CSRF 派生与密码修改保留当前会话使用，不回写明文到 DB。
 	sess.SessionID = sessionID
-	u.SSOBound = u.OIDCSubject != ""
+	u.SSOBound = u.OIDCSubject != "" || hasMultiSSO
 
 	// 活跃时间节流写库（距上次 > 60s 且内存中去重），减少热路径写竞争。
 	if s.shouldTouchLastSeen(sessionHash, sess.LastSeenAt, now) {

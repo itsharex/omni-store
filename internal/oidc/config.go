@@ -9,7 +9,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
+
+	"github.com/omni-store/omnistore/internal/sso"
 )
 
 // SettingKey 是 system_settings 中保存 OIDC 配置 JSON 的键。
@@ -67,18 +68,32 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// Settings 读写 system_settings 中的 SSO 配置。
+// Settings 读写默认 OIDC 配置（2.2.0 起底层统一委托给 sso_providers 表，兼容 2.1.0 API 与测试）。
 type Settings struct {
-	db *sql.DB
+	db    *sql.DB
+	store *sso.Store
 }
 
 // NewSettings 创建配置存储。
 func NewSettings(db *sql.DB) *Settings {
-	return &Settings{db: db}
+	return &Settings{db: db, store: sso.NewStore(db)}
 }
 
-// Load 读取配置；未配置或 JSON 损坏时返回未启用的默认值。
+// Load 读取默认 OIDC 配置；优先从 sso_providers 读取，不存在时兜底读历史 system_settings。
 func (s *Settings) Load() (*Config, error) {
+	if p, err := s.store.GetLegacyDefault(); err == nil {
+		return &Config{
+			Enabled:          p.Enabled,
+			Issuer:           p.Issuer,
+			ClientID:         p.ClientID,
+			ClientSecret:     p.ClientSecret,
+			Scopes:           p.Scopes,
+			AutoLinkUsername: p.AutoLinkUsername,
+			AutoCreateUsers:  p.AutoCreateUsers,
+		}, nil
+	} else if !errors.Is(err, sso.ErrNotFound) {
+		return nil, err
+	}
 	var val string
 	err := s.db.QueryRow(`SELECT value FROM system_settings WHERE key = ?`, SettingKey).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -94,14 +109,16 @@ func (s *Settings) Load() (*Config, error) {
 	return cfg, nil
 }
 
-// Save 保存配置（upsert，复用 branding 的 system_settings 写入模式）。
+// Save 保存默认 OIDC 配置并同步写入 sso_providers('default-oidc')。
 func (s *Settings) Save(cfg *Config) error {
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
-	  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		SettingKey, string(raw), time.Now().UTC())
+	_, err := s.store.UpsertLegacyDefault(&sso.Provider{
+		Enabled:          cfg.Enabled,
+		Issuer:           cfg.Issuer,
+		ClientID:         cfg.ClientID,
+		ClientSecret:     cfg.ClientSecret,
+		Scopes:           cfg.Scopes,
+		AutoLinkUsername: cfg.AutoLinkUsername,
+		AutoCreateUsers:  cfg.AutoCreateUsers,
+	})
 	return err
 }

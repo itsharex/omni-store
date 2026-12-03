@@ -29,6 +29,10 @@ var (
 	ErrAlreadyInitialized = errors.New("系统已初始化")
 	// ErrOIDCIdentityTaken OIDC 身份已被其他账号绑定。
 	ErrOIDCIdentityTaken = errors.New("该 SSO 身份已绑定其他账号")
+	// ErrSSOProviderBound 当前账号已绑定该提供商的另一个外部身份。
+	ErrSSOProviderBound = errors.New("当前账号已绑定该提供商的其他外部身份，请先解绑后再更换")
+	// ErrSSOIdentityNotFound 当前账号未绑定指定提供商。
+	ErrSSOIdentityNotFound = errors.New("未绑定该 SSO 提供商")
 	// ErrNoPassword 账号未设置本地密码（SSO 建号账号）。
 	ErrNoPassword = errors.New("账号未设置本地密码")
 )
@@ -215,9 +219,17 @@ func (s *Service) BindOIDC(userID int64, issuer, subject string) error {
 	return nil
 }
 
-// UnbindOIDC 解除用户的 OIDC 绑定。
+// UnbindOIDC 解除用户的全部 SSO/OIDC 绑定（兼容 2.1.0 路由）。
 func (s *Service) UnbindOIDC(userID int64) error {
-	res, err := s.db.Exec(`UPDATE users SET oidc_iss = '', oidc_sub = '', updated_at = ? WHERE id = ?`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM user_sso_identities WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`UPDATE users SET oidc_iss = '', oidc_sub = '', updated_at = ? WHERE id = ?`,
 		time.Now().UTC(), userID)
 	if err != nil {
 		return err
@@ -225,7 +237,332 @@ func (s *Service) UnbindOIDC(userID int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
+}
+
+// SSOIdentityInput 描述一次 SSO 绑定/建号写入所需的外部身份数据。
+type SSOIdentityInput struct {
+	ProviderID         string
+	Issuer             string
+	Subject            string
+	ExternalIdentifier string
+	ExternalEmail      string
+	AvatarURL          string
+}
+
+// GetBySSOIdentity 按 (provider_id, subject) 查找已绑定的本地用户。
+func (s *Service) GetBySSOIdentity(providerID, subject string) (*models.User, error) {
+	return scanUser(s.readDB().QueryRow(`SELECT `+userColumnsWithAlias("u")+`
+	  FROM user_sso_identities usi
+	  JOIN users u ON u.id = usi.user_id
+	  WHERE usi.provider_id = ? AND usi.subject = ?`, providerID, subject))
+}
+
+// HasSSOIdentityForProvider 判断用户是否已绑定指定提供商。
+func (s *Service) HasSSOIdentityForProvider(userID int64, providerID string) (bool, error) {
+	var exists int
+	err := s.readDB().QueryRow(
+		`SELECT EXISTS(SELECT 1 FROM user_sso_identities WHERE user_id = ? AND provider_id = ?)`,
+		userID, providerID,
+	).Scan(&exists)
+	return exists == 1, err
+}
+
+// CountSSOIdentities 返回用户当前已绑定的 SSO 身份数量。
+func (s *Service) CountSSOIdentities(userID int64) (int, error) {
+	var count int
+	if err := s.readDB().QueryRow(`SELECT COUNT(*) FROM user_sso_identities WHERE user_id = ?`, userID).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		return count, nil
+	}
+	var legacySub string
+	err := s.readDB().QueryRow(`SELECT oidc_sub FROM users WHERE id = ?`, userID).Scan(&legacySub)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if legacySub != "" {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// BindSSOIdentity 将指定提供商的外部身份绑定到目标本地用户（支持同一用户绑定多个不同提供商）。
+// 同一 (provider_id, subject) 绑定到同一用户时幂等更新元信息；已被他人占用时返回 ErrOIDCIdentityTaken；
+// 同一用户已在该提供商绑定其他外部账号时返回 ErrSSOProviderBound。
+func (s *Service) BindSSOIdentity(userID int64, in SSOIdentityInput) error {
+	if strings.TrimSpace(in.ProviderID) == "" || strings.TrimSpace(in.Subject) == "" {
+		return fmt.Errorf("SSO 提供商与外部主体标识不能为空")
+	}
+	now := time.Now().UTC()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var currentEmail, currentAvatar string
+	if err := tx.QueryRow(`SELECT email, avatar_url FROM users WHERE id = ?`, userID).Scan(&currentEmail, &currentAvatar); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+
+	var existingOwner int64
+	err = tx.QueryRow(`SELECT user_id FROM user_sso_identities WHERE provider_id = ? AND subject = ?`,
+		in.ProviderID, in.Subject).Scan(&existingOwner)
+	if err == nil {
+		if existingOwner != userID {
+			return ErrOIDCIdentityTaken
+		}
+		if _, err := tx.Exec(`UPDATE user_sso_identities
+		  SET issuer = ?, external_identifier = ?, external_email = ?, avatar_url = ?, updated_at = ?
+		  WHERE provider_id = ? AND subject = ?`,
+			in.Issuer, strings.TrimSpace(in.ExternalIdentifier), strings.TrimSpace(in.ExternalEmail),
+			strings.TrimSpace(in.AvatarURL), now, in.ProviderID, in.Subject); err != nil {
+			return err
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		var existingSubject string
+		pErr := tx.QueryRow(`SELECT subject FROM user_sso_identities WHERE user_id = ? AND provider_id = ?`,
+			userID, in.ProviderID).Scan(&existingSubject)
+		if pErr == nil && existingSubject != in.Subject {
+			return ErrSSOProviderBound
+		} else if pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+			return pErr
+		}
+		if _, err := tx.Exec(`INSERT INTO user_sso_identities
+		  (user_id, provider_id, issuer, subject, external_identifier, external_email, avatar_url, created_at, updated_at)
+		  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			userID, in.ProviderID, in.Issuer, in.Subject,
+			strings.TrimSpace(in.ExternalIdentifier), strings.TrimSpace(in.ExternalEmail),
+			strings.TrimSpace(in.AvatarURL), now, now); err != nil {
+			msg := err.Error()
+			if strings.Contains(msg, "user_sso_identities.provider_id, user_sso_identities.subject") {
+				return ErrOIDCIdentityTaken
+			}
+			if strings.Contains(msg, "user_sso_identities.user_id, user_sso_identities.provider_id") {
+				return ErrSSOProviderBound
+			}
+			return err
+		}
+	} else {
+		return err
+	}
+
+	// 补齐空邮箱与空头像。
+	nextEmail := currentEmail
+	if nextEmail == "" && strings.TrimSpace(in.ExternalEmail) != "" {
+		nextEmail = strings.TrimSpace(in.ExternalEmail)
+	}
+	nextAvatar := currentAvatar
+	if nextAvatar == "" && strings.TrimSpace(in.AvatarURL) != "" {
+		nextAvatar = strings.TrimSpace(in.AvatarURL)
+	}
+	if nextEmail != currentEmail || nextAvatar != currentAvatar {
+		if _, err := tx.Exec(`UPDATE users SET email = ?, avatar_url = ?, updated_at = ? WHERE id = ?`,
+			nextEmail, nextAvatar, now, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UnbindSSOIdentity 解除用户在指定 SSO 提供商上的绑定。
+func (s *Service) UnbindSSOIdentity(userID int64, providerID string) error {
+	providerID = strings.TrimSpace(providerID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var legacySub string
+	if err := tx.QueryRow(`SELECT oidc_sub FROM users WHERE id = ?`, userID).Scan(&legacySub); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+
+	var removedSub string
+	_ = tx.QueryRow(`SELECT subject FROM user_sso_identities WHERE user_id = ? AND provider_id = ?`, userID, providerID).Scan(&removedSub)
+
+	res, err := tx.Exec(`DELETE FROM user_sso_identities WHERE user_id = ? AND provider_id = ?`, userID, providerID)
+	if err != nil {
+		return err
+	}
+	deleted, _ := res.RowsAffected()
+	if deleted == 0 {
+		// 兼容旧数据：若只存在 users.oidc_sub 且正在解绑 default-oidc，允许清理。
+		if providerID == "default-oidc" && legacySub != "" {
+			if _, err := tx.Exec(`UPDATE users SET oidc_iss = '', oidc_sub = '', updated_at = ? WHERE id = ?`,
+				time.Now().UTC(), userID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		return ErrSSOIdentityNotFound
+	}
+	if legacySub != "" && (removedSub == legacySub || providerID == "default-oidc") {
+		if _, err := tx.Exec(`UPDATE users SET oidc_iss = '', oidc_sub = '', updated_at = ? WHERE id = ?`,
+			time.Now().UTC(), userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListSSOIdentities 列出单个用户的全部 SSO 绑定记录。
+func (s *Service) ListSSOIdentities(userID int64) ([]models.UserSSOIdentity, error) {
+	rows, err := s.readDB().Query(`SELECT
+	    usi.provider_id, p.name, p.type, p.template, p.enabled,
+	    usi.external_identifier, usi.external_email, usi.avatar_url, usi.created_at
+	  FROM user_sso_identities usi
+	  JOIN sso_providers p ON p.id = usi.provider_id
+	  WHERE usi.user_id = ?
+	  ORDER BY p.sort_order ASC, usi.created_at ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.UserSSOIdentity, 0)
+	for rows.Next() {
+		var item models.UserSSOIdentity
+		if err := rows.Scan(
+			&item.ProviderID, &item.ProviderName, &item.ProviderType, &item.ProviderTemplate, &item.ProviderEnabled,
+			&item.ExternalIdentifier, &item.ExternalEmail, &item.AvatarURL, &item.BoundAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ListSSOIdentitiesByUsers 批量读取多个用户的 SSO 绑定，避免用户列表 N+1 查询。
+func (s *Service) ListSSOIdentitiesByUsers(userIDs []int64) (map[int64][]models.UserSSOIdentity, error) {
+	out := make(map[int64][]models.UserSSOIdentity, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(userIDs))
+	args := make([]any, len(userIDs))
+	for i, id := range userIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.readDB().Query(`SELECT
+	    usi.user_id, usi.provider_id, p.name, p.type, p.template, p.enabled,
+	    usi.external_identifier, usi.external_email, usi.avatar_url, usi.created_at
+	  FROM user_sso_identities usi
+	  JOIN sso_providers p ON p.id = usi.provider_id
+	  WHERE usi.user_id IN (`+strings.Join(placeholders, ",")+`)
+	  ORDER BY p.sort_order ASC, usi.created_at ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid int64
+		var item models.UserSSOIdentity
+		if err := rows.Scan(
+			&uid, &item.ProviderID, &item.ProviderName, &item.ProviderType, &item.ProviderTemplate, &item.ProviderEnabled,
+			&item.ExternalIdentifier, &item.ExternalEmail, &item.AvatarURL, &item.BoundAt,
+		); err != nil {
+			return nil, err
+		}
+		out[uid] = append(out[uid], item)
+	}
+	return out, rows.Err()
+}
+
+// CreateSSOUser 在事务内创建无密码普通账号并写入首个 SSO 身份绑定。
+func (s *Service) CreateSSOUser(username, displayName, email, avatarURL string, in SSOIdentityInput) (*models.User, error) {
+	username = strings.TrimSpace(username)
+	if !usernameRe.MatchString(username) {
+		return nil, ErrInvalidUsername
+	}
+	if strings.TrimSpace(in.ProviderID) == "" || strings.TrimSpace(in.Subject) == "" {
+		return nil, fmt.Errorf("SSO 提供商与外部主体标识不能为空")
+	}
+	if displayName = strings.TrimSpace(displayName); displayName == "" {
+		displayName = username
+	}
+	email = strings.TrimSpace(email)
+	avatarURL = strings.TrimSpace(avatarURL)
+
+	now := time.Now().UTC()
+	for range 5 {
+		publicID := auth.NewPublicID("u")
+		tx, err := s.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		res, err := tx.Exec(`INSERT INTO users
+		  (user_public_id, username, display_name, password_hash, role, is_disabled, email, avatar_url, created_at, updated_at)
+		  VALUES (?, ?, ?, '', ?, 0, ?, ?, ?, ?)`,
+			publicID, username, displayName, models.RoleUser, email, avatarURL, now, now)
+		if err != nil {
+			_ = tx.Rollback()
+			msg := err.Error()
+			if strings.Contains(msg, "users.username") {
+				return nil, ErrUsernameTaken
+			}
+			if strings.Contains(msg, "users.user_public_id") {
+				continue
+			}
+			return nil, fmt.Errorf("创建 SSO 用户失败: %w", err)
+		}
+		userID, _ := res.LastInsertId()
+		if _, err := tx.Exec(`INSERT INTO user_sso_identities
+		  (user_id, provider_id, issuer, subject, external_identifier, external_email, avatar_url, created_at, updated_at)
+		  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			userID, in.ProviderID, in.Issuer, in.Subject,
+			strings.TrimSpace(in.ExternalIdentifier), strings.TrimSpace(in.ExternalEmail),
+			strings.TrimSpace(in.AvatarURL), now, now); err != nil {
+			_ = tx.Rollback()
+			if strings.Contains(err.Error(), "user_sso_identities.provider_id, user_sso_identities.subject") {
+				return nil, ErrOIDCIdentityTaken
+			}
+			return nil, fmt.Errorf("写入 SSO 身份绑定失败: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return s.GetByID(userID)
+	}
+	return nil, fmt.Errorf("生成 user_public_id 失败")
+}
+
+// SyncSSOProfile 在 SSO 登录成功后刷新外部头像（非空即更新）并按需补齐空邮箱，同时刷新身份表元数据。
+func (s *Service) SyncSSOProfile(userID int64, in SSOIdentityInput) error {
+	now := time.Now().UTC()
+	avatar := strings.TrimSpace(in.AvatarURL)
+	email := strings.TrimSpace(in.ExternalEmail)
+	extID := strings.TrimSpace(in.ExternalIdentifier)
+	if in.ProviderID != "" && in.Subject != "" {
+		_, _ = s.db.Exec(`UPDATE user_sso_identities
+		  SET external_identifier = CASE WHEN ? != '' THEN ? ELSE external_identifier END,
+		      external_email = CASE WHEN ? != '' THEN ? ELSE external_email END,
+		      avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+		      updated_at = ?
+		  WHERE user_id = ? AND provider_id = ? AND subject = ?`,
+			extID, extID, email, email, avatar, avatar, now, userID, in.ProviderID, in.Subject)
+	}
+	if avatar == "" && email == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE users
+	  SET avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+	      email = CASE WHEN email = '' AND ? != '' THEN ? ELSE email END,
+	      updated_at = ?
+	  WHERE id = ?`,
+		avatar, avatar, email, email, now, userID)
+	return err
 }
 
 // CreateOIDCUser 由 IdP 身份（JIT）创建无密码本地账号：角色固定 user，
@@ -276,19 +613,24 @@ func (s *Service) HasPassword(id int64) (bool, error) {
 	return hash != "", err
 }
 
-const userColumns = `id, user_public_id, username, display_name, role, is_disabled, quota_bytes, email, oidc_iss, oidc_sub, created_at, updated_at`
+const userColumns = `id, user_public_id, username, display_name, role, is_disabled, quota_bytes, email, avatar_url, oidc_iss, oidc_sub, EXISTS(SELECT 1 FROM user_sso_identities usi WHERE usi.user_id = users.id), created_at, updated_at`
+
+func userColumnsWithAlias(alias string) string {
+	return alias + `.id, ` + alias + `.user_public_id, ` + alias + `.username, ` + alias + `.display_name, ` + alias + `.role, ` + alias + `.is_disabled, ` + alias + `.quota_bytes, ` + alias + `.email, ` + alias + `.avatar_url, ` + alias + `.oidc_iss, ` + alias + `.oidc_sub, EXISTS(SELECT 1 FROM user_sso_identities usi2 WHERE usi2.user_id = ` + alias + `.id), ` + alias + `.created_at, ` + alias + `.updated_at`
+}
 
 func scanUser(row interface{ Scan(...any) error }) (*models.User, error) {
 	var u models.User
+	var hasMultiSSO bool
 	err := row.Scan(&u.ID, &u.UserPublicID, &u.Username, &u.DisplayName, &u.Role, &u.IsDisabled, &u.QuotaBytes,
-		&u.Email, &u.OIDCIssuer, &u.OIDCSubject, &u.CreatedAt, &u.UpdatedAt)
+		&u.Email, &u.AvatarURL, &u.OIDCIssuer, &u.OIDCSubject, &hasMultiSSO, &u.CreatedAt, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	u.SSOBound = u.OIDCSubject != ""
+	u.SSOBound = u.OIDCSubject != "" || hasMultiSSO
 	return &u, nil
 }
 
@@ -384,6 +726,7 @@ func (s *Service) Delete(id int64) error {
 		`DELETE FROM s3_credentials WHERE owner_user_id = ?`,
 		`DELETE FROM user_access_policies WHERE user_id = ?`,
 		`DELETE FROM user_preferences WHERE user_id = ?`,
+		`DELETE FROM user_sso_identities WHERE user_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err

@@ -28,6 +28,7 @@ import (
 	"github.com/omni-store/omnistore/internal/security"
 	"github.com/omni-store/omnistore/internal/shares"
 	"github.com/omni-store/omnistore/internal/sources"
+	"github.com/omni-store/omnistore/internal/sso"
 	"github.com/omni-store/omnistore/internal/staticassets"
 	"github.com/omni-store/omnistore/internal/users"
 )
@@ -145,6 +146,12 @@ func New(cfg *config.Config, pool *db.Pool, logger *slog.Logger) (*App, error) {
 	anonLimiter := imagebed.NewRateLimiter(cfg.ImageBed.AnonymousRateLimit.PerIPPerHour)
 	opsSvc := operations.NewService(writeDB, cfg.DatabasePath(), cfg.Data.Dir, buildinfo.Version,
 		srcSvc, fileSvc, ibSvc, sessSvc, httpserver.MultipartCleanupAdapter(s3MP))
+	ssoStore := sso.NewStore(writeDB)
+	ssoStore.SetReadDB(readDB)
+	if err := ssoStore.MigrateLegacyIfNeeded(); err != nil {
+		_ = srcSvc.Close()
+		return nil, fmt.Errorf("迁移历史 SSO 配置失败: %w", err)
+	}
 	oidcSettings := oidc.NewSettings(writeDB)
 
 	httpSrv, server := httpserver.NewWithDeps(httpserver.Deps{
@@ -167,6 +174,7 @@ func New(cfg *config.Config, pool *db.Pool, logger *slog.Logger) (*App, error) {
 		Audit:        auditLogger,
 		Proxy:        proxyResolver,
 		OIDCSettings: oidcSettings,
+		SSOStore:     ssoStore,
 		S3Keys:       s3Keys,
 		S3Multipart:  s3MP,
 		Lifecycle:    life,

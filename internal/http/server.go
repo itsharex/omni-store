@@ -27,6 +27,7 @@ import (
 	"github.com/omni-store/omnistore/internal/security"
 	"github.com/omni-store/omnistore/internal/shares"
 	"github.com/omni-store/omnistore/internal/sources"
+	"github.com/omni-store/omnistore/internal/sso"
 	"github.com/omni-store/omnistore/internal/staticassets"
 	"github.com/omni-store/omnistore/internal/users"
 	"github.com/omni-store/omnistore/internal/webdav"
@@ -54,6 +55,7 @@ type Deps struct {
 	Audit          *audit.Logger
 	Proxy          *security.ProxyResolver
 	OIDCSettings   *oidc.Settings
+	SSOStore       *sso.Store
 	S3Keys         *s3api.Credentials
 	S3Multipart    *s3api.MultipartStore
 	Lifecycle      *lifecycle.Manager
@@ -62,33 +64,33 @@ type Deps struct {
 
 // Server 聚合 HTTP 层依赖。
 type Server struct {
-	cfg             *config.Config
-	db              *sql.DB
-	logger          *slog.Logger
-	users           *users.Service
-	sources         *sources.Service
-	files           *files.Service
-	public          *publicdisk.Service
-	shares          *shares.Service
-	sessions        *auth.Sessions
-	loginLimiter    *auth.LoginLimiter
-	tokens          *auth.Tokens
-	imagebed        *imagebed.Service
-	anonLimiter     *imagebed.RateLimiter
-	capabilities    *capabilities.Service
-	staticassets    *staticassets.Service
-	operations      *operations.Service
-	audit           *audit.Logger
-	proxy           *security.ProxyResolver
-	oidcSettings    *oidc.Settings
-	oidcMu          sync.Mutex
-	oidcClient      *oidc.Client
-	oidcFingerprint string
-	s3Keys          *s3api.Credentials
-	s3Multipart     *s3api.MultipartStore
-	s3Handler       http.Handler
-	lifecycle       *lifecycle.Manager
-	bootstrapToken  string
+	cfg            *config.Config
+	db             *sql.DB
+	logger         *slog.Logger
+	users          *users.Service
+	sources        *sources.Service
+	files          *files.Service
+	public         *publicdisk.Service
+	shares         *shares.Service
+	sessions       *auth.Sessions
+	loginLimiter   *auth.LoginLimiter
+	tokens         *auth.Tokens
+	imagebed       *imagebed.Service
+	anonLimiter    *imagebed.RateLimiter
+	capabilities   *capabilities.Service
+	staticassets   *staticassets.Service
+	operations     *operations.Service
+	audit          *audit.Logger
+	proxy          *security.ProxyResolver
+	oidcSettings   *oidc.Settings
+	ssoStore       *sso.Store
+	ssoMu          sync.Mutex
+	ssoClients     map[string]cachedSSOClient
+	s3Keys         *s3api.Credentials
+	s3Multipart    *s3api.MultipartStore
+	s3Handler      http.Handler
+	lifecycle      *lifecycle.Manager
+	bootstrapToken string
 }
 
 func (s *Server) lifecycleManager() *lifecycle.Manager {
@@ -146,6 +148,7 @@ func New(cfg *config.Config, dbConn *sql.DB, logger *slog.Logger) (*http.Server,
 		Audit:        audit.New(dbConn, cfg.Audit.Enabled, cfg.Audit.MaxEntries, logger),
 		Proxy:        security.NewProxyResolver(cfg.Server.TrustedProxies),
 		OIDCSettings: oidc.NewSettings(dbConn),
+		SSOStore:     sso.NewStore(dbConn),
 		S3Keys:       s3Keys,
 		S3Multipart:  s3MP,
 		Lifecycle:    life,
@@ -162,6 +165,15 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	}
 	if bootstrapToken == "" {
 		bootstrapToken = auth.NewRandomToken("setup-", 24)
+	}
+	ssoStore := deps.SSOStore
+	if ssoStore == nil && deps.DB != nil {
+		ssoStore = sso.NewStore(deps.DB)
+	}
+	if ssoStore != nil {
+		if err := ssoStore.MigrateLegacyIfNeeded(); err != nil && logger != nil {
+			logger.Warn("迁移历史 SSO 配置失败", "err", err)
+		}
 	}
 	s := &Server{
 		cfg:            cfg,
@@ -183,6 +195,8 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 		audit:          deps.Audit,
 		proxy:          deps.Proxy,
 		oidcSettings:   deps.OIDCSettings,
+		ssoStore:       ssoStore,
+		ssoClients:     make(map[string]cachedSSOClient),
 		s3Keys:         deps.S3Keys,
 		s3Multipart:    deps.S3Multipart,
 		lifecycle:      deps.Lifecycle,
@@ -209,7 +223,9 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 
-	// OIDC 单点登录（2.1.0，后端驱动 302 流程）
+	// 多提供商单点登录（2.2.0，支持 OIDC + OAuth2）与 2.1.0 OIDC 兼容路由
+	mux.HandleFunc("GET /api/v1/auth/sso/{id}/login", s.handleSSOLogin)
+	mux.HandleFunc("GET /api/v1/auth/sso/{id}/callback", s.handleSSOCallback)
 	mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
 	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
 
@@ -218,6 +234,8 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	mux.HandleFunc("GET /api/v1/me/preferences", s.requireAuth(s.handleMyPreferences))
 	mux.HandleFunc("PATCH /api/v1/me/preferences", s.requireAuth(s.handleUpdatePreferences))
 	mux.HandleFunc("POST /api/v1/me/password", s.requireAuth(s.handleChangePassword))
+	mux.HandleFunc("GET /api/v1/me/sso-identities", s.requireAuth(s.handleListMySSOIdentities))
+	mux.HandleFunc("POST /api/v1/me/sso-identities/{provider_id}/unbind", s.requireAuth(s.handleUnbindMySSOIdentity))
 	mux.HandleFunc("POST /api/v1/me/oidc/unbind", s.requireAuth(s.handleUnbindMyOIDC))
 	mux.HandleFunc("GET /api/v1/me/activity", s.requireAuth(s.handleMyActivity))
 	mux.HandleFunc("GET /api/v1/me/recent-files", s.requireAuth(s.handleMyRecentFiles))
@@ -245,6 +263,7 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	mux.HandleFunc("PATCH /api/v1/admin/users/{id}/quota", s.requireAdmin(s.handleAdminSetUserQuota))
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/revoke-credentials", s.requireAdmin(s.handleAdminRevokeUserCredentials))
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/unbind-oidc", s.requireAdmin(s.handleAdminUnbindOIDC))
+	mux.HandleFunc("DELETE /api/v1/admin/users/{id}/sso-identities/{provider_id}", s.requireAdmin(s.handleAdminUnbindSSOIdentity))
 	mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.requireAdmin(s.handleAdminDeleteUser))
 
 	// 管理员：概览（dashboard 聚合数据）
@@ -377,7 +396,12 @@ func NewWithDeps(deps Deps) (*http.Server, *Server) {
 	mux.HandleFunc("GET /api/v1/admin/branding", s.requireAdmin(s.handleAdminGetBranding))
 	mux.HandleFunc("PUT /api/v1/admin/branding", s.requireAdmin(s.handleAdminSetBranding))
 
-	// 管理员：OIDC 单点登录配置（2.1.0）
+	// 管理员：多提供商 SSO 管理（2.2.0）与 2.1.0 单 OIDC 兼容路由
+	mux.HandleFunc("GET /api/v1/admin/sso/providers", s.requireAdmin(s.handleAdminListSSOProviders))
+	mux.HandleFunc("POST /api/v1/admin/sso/providers", s.requireAdmin(s.handleAdminCreateSSOProvider))
+	mux.HandleFunc("POST /api/v1/admin/sso/providers/test", s.requireAdmin(s.handleAdminTestSSOProvider))
+	mux.HandleFunc("PUT /api/v1/admin/sso/providers/{id}", s.requireAdmin(s.handleAdminUpdateSSOProvider))
+	mux.HandleFunc("DELETE /api/v1/admin/sso/providers/{id}", s.requireAdmin(s.handleAdminDeleteSSOProvider))
 	mux.HandleFunc("GET /api/v1/admin/oidc", s.requireAdmin(s.handleAdminGetOIDC))
 	mux.HandleFunc("PUT /api/v1/admin/oidc", s.requireAdmin(s.handleAdminSetOIDC))
 	mux.HandleFunc("POST /api/v1/admin/oidc/test", s.requireAdmin(s.handleAdminTestOIDC))

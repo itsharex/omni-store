@@ -18,7 +18,15 @@ type tableSchemaContract struct {
 var runtimeSchemaContracts = []tableSchemaContract{
 	{
 		table:           "users",
-		requiredColumns: []string{"id", "user_public_id", "username", "password_hash", "role", "is_disabled", "email", "oidc_iss", "oidc_sub"},
+		requiredColumns: []string{"id", "user_public_id", "username", "password_hash", "role", "is_disabled", "email", "oidc_iss", "oidc_sub", "avatar_url"},
+	},
+	{
+		table:           "sso_providers",
+		requiredColumns: []string{"id", "name", "type", "template", "enabled", "issuer", "client_id", "client_secret", "auth_url", "token_url", "user_info_url", "scopes", "identifier_field", "display_name_field", "email_field", "avatar_field", "identifier_filter", "auto_link_username", "auto_create_users", "sort_order"},
+	},
+	{
+		table:           "user_sso_identities",
+		requiredColumns: []string{"id", "user_id", "provider_id", "issuer", "subject", "external_identifier", "external_email", "avatar_url", "created_at", "updated_at"},
 	},
 	{
 		table:            "sessions",

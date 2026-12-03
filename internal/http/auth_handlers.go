@@ -108,24 +108,38 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 
 // handleAuthStatus 供公开页面无副作用地判断当前浏览器是否已登录。
 // 未登录和会话过期都返回 200，避免公开页面为了渲染入口制造 401 控制台噪声。
-// oidc_enabled 供登录页决定是否展示 SSO 登录入口。
+// oidc_enabled 与 sso_providers 供登录页展示一个或多个 SSO 登录入口。
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	providers := s.publicSSOProviders()
+	ssoEnabled := len(providers) > 0
 	cookie, err := r.Cookie(auth.SessionCookieName)
 	if err != nil {
-		WriteData(w, r, map[string]any{"authenticated": false, "oidc_enabled": s.oidcEnabled()})
+		WriteData(w, r, map[string]any{
+			"authenticated": false,
+			"oidc_enabled":  ssoEnabled,
+			"sso_providers": providers,
+		})
 		return
 	}
 	if _, _, err := s.sessions.Validate(cookie.Value); err != nil {
 		if errors.Is(err, auth.ErrSessionInvalid) {
 			s.clearSessionCookie(w)
-			WriteData(w, r, map[string]any{"authenticated": false, "oidc_enabled": s.oidcEnabled()})
+			WriteData(w, r, map[string]any{
+				"authenticated": false,
+				"oidc_enabled":  ssoEnabled,
+				"sso_providers": providers,
+			})
 			return
 		}
 		WriteError(w, r, CodeInternalError, "查询登录状态失败", nil)
 		return
 	}
-	WriteData(w, r, map[string]any{"authenticated": true, "oidc_enabled": s.oidcEnabled()})
+	WriteData(w, r, map[string]any{
+		"authenticated": true,
+		"oidc_enabled":  ssoEnabled,
+		"sso_providers": providers,
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -241,13 +255,22 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	WriteData(w, r, map[string]any{"ok": true})
 }
 
-// handleMe 返回当前用户和 Session 级稳定的 CSRF Token（SPA 刷新后恢复登录态用）。
+// handleMe 返回当前用户、已绑定 SSO 列表、是否有本地密码和 Session 级稳定的 CSRF Token。
 // GET 不修改 CSRF 状态，避免多个标签页互相使 Token 失效。
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sess := currentSession(r.Context())
+	u := *CurrentUser(r.Context())
+	if identities, err := s.users.ListSSOIdentities(u.ID); err == nil {
+		u.SSOIdentities = identities
+		if len(identities) > 0 {
+			u.SSOBound = true
+		}
+	}
+	hasPassword, _ := s.users.HasPassword(u.ID)
 	WriteData(w, r, map[string]any{
-		"user":       CurrentUser(r.Context()),
-		"csrf_token": s.sessions.CSRFToken(sess.SessionID),
+		"user":         &u,
+		"csrf_token":   s.sessions.CSRFToken(sess.SessionID),
+		"has_password": hasPassword,
 	})
 }
 

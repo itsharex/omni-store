@@ -187,7 +187,19 @@ func reconcileV210Schema(ctx context.Context, pinned *sql.Conn) error {
 	if err != nil {
 		return fmt.Errorf("检查 sessions 表结构失败: %w", err)
 	}
-	if hasSourceUsage && !hasLegacyCSRFCol {
+	hasAvatarCol, err := tableHasColumn(ctx, pinned, "users", "avatar_url")
+	if err != nil {
+		return fmt.Errorf("检查 users 表结构失败: %w", err)
+	}
+	hasSSOProviders, err := tableExists(ctx, pinned, "sso_providers")
+	if err != nil {
+		return fmt.Errorf("检查 sso_providers 表失败: %w", err)
+	}
+	hasSSOIdentities, err := tableExists(ctx, pinned, "user_sso_identities")
+	if err != nil {
+		return fmt.Errorf("检查 user_sso_identities 表失败: %w", err)
+	}
+	if hasSourceUsage && !hasLegacyCSRFCol && hasAvatarCol && hasSSOProviders && hasSSOIdentities {
 		return nil
 	}
 
@@ -204,6 +216,59 @@ func reconcileV210Schema(ctx context.Context, pinned *sql.Conn) error {
 	}
 	defer tx.Rollback()
 
+	if !hasAvatarCol {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("补建 v2.1.0 users.avatar_url 列失败: %w", err)
+		}
+	}
+	if !hasSSOProviders {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS sso_providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL CHECK(type IN ('oidc', 'oauth2')),
+  template TEXT NOT NULL DEFAULT 'custom',
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+  issuer TEXT NOT NULL DEFAULT '',
+  client_id TEXT NOT NULL DEFAULT '',
+  client_secret TEXT NOT NULL DEFAULT '',
+  auth_url TEXT NOT NULL DEFAULT '',
+  token_url TEXT NOT NULL DEFAULT '',
+  user_info_url TEXT NOT NULL DEFAULT '',
+  scopes TEXT NOT NULL DEFAULT '',
+  identifier_field TEXT NOT NULL DEFAULT '',
+  display_name_field TEXT NOT NULL DEFAULT '',
+  email_field TEXT NOT NULL DEFAULT '',
+  avatar_field TEXT NOT NULL DEFAULT '',
+  identifier_filter TEXT NOT NULL DEFAULT '',
+  auto_link_username INTEGER NOT NULL DEFAULT 0 CHECK(auto_link_username IN (0, 1)),
+  auto_create_users INTEGER NOT NULL DEFAULT 0 CHECK(auto_create_users IN (0, 1)),
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL
+)`); err != nil {
+			return fmt.Errorf("补建 v2.1.0 sso_providers 表失败: %w", err)
+		}
+	}
+	if !hasSSOIdentities {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS user_sso_identities (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider_id TEXT NOT NULL REFERENCES sso_providers(id) ON DELETE CASCADE,
+  issuer TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL,
+  external_identifier TEXT NOT NULL DEFAULT '',
+  external_email TEXT NOT NULL DEFAULT '',
+  avatar_url TEXT NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  updated_at DATETIME NOT NULL,
+  UNIQUE(provider_id, subject),
+  UNIQUE(user_id, provider_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_sso_identities_user ON user_sso_identities(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_sso_identities_provider ON user_sso_identities(provider_id);`); err != nil {
+			return fmt.Errorf("补建 v2.1.0 user_sso_identities 表失败: %w", err)
+		}
+	}
 	if !hasSourceUsage {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS source_usage (
   storage_source_id INTEGER PRIMARY KEY REFERENCES storage_sources(id) ON DELETE CASCADE,

@@ -13,77 +13,195 @@ import (
 	"github.com/omni-store/omnistore/internal/auth"
 	"github.com/omni-store/omnistore/internal/models"
 	"github.com/omni-store/omnistore/internal/oidc"
+	"github.com/omni-store/omnistore/internal/sso"
 	"github.com/omni-store/omnistore/internal/users"
 )
 
-// 登录页 sso_error 参数：错误明细不入 URL，前端按码展示中文提示。
+// 登录页 / 个人资料页 sso_error 参数：错误明细不入 URL，前端按码展示中文提示。
 const (
-	oidcErrDisabled          = "oidc_disabled"
-	oidcErrNotConfigured     = "oidc_not_configured"
-	oidcErrStateMismatch     = "oidc_state_mismatch"
-	oidcErrProviderDenied    = "oidc_provider_denied"
-	oidcErrExchangeFailed    = "oidc_exchange_failed"
-	oidcErrIdentityUnbound   = "oidc_identity_unbound"
-	oidcErrIdentityTaken     = "oidc_identity_taken"
-	oidcErrUsernameInvalid   = "oidc_username_invalid"
-	oidcErrUsernameMissing   = "oidc_username_missing"
-	oidcErrUsernameConflict  = "oidc_username_conflict"
-	oidcErrAccountDisabled   = "oidc_account_disabled"
-	oidcErrBindRequiresLogin = "oidc_bind_requires_login"
-	oidcErrRateLimited       = "oidc_rate_limited"
-	oidcErrInternal          = "oidc_internal"
+	oidcErrDisabled            = "oidc_disabled"
+	oidcErrNotConfigured       = "oidc_not_configured"
+	oidcErrStateMismatch       = "oidc_state_mismatch"
+	oidcErrProviderDenied      = "oidc_provider_denied"
+	oidcErrExchangeFailed      = "oidc_exchange_failed"
+	oidcErrIdentityUnbound     = "oidc_identity_unbound"
+	oidcErrIdentityTaken       = "oidc_identity_taken"
+	oidcErrUsernameInvalid     = "oidc_username_invalid"
+	oidcErrUsernameMissing     = "oidc_username_missing"
+	oidcErrUsernameConflict    = "oidc_username_conflict"
+	oidcErrAccountDisabled     = "oidc_account_disabled"
+	oidcErrBindRequiresLogin   = "oidc_bind_requires_login"
+	oidcErrRateLimited         = "oidc_rate_limited"
+	oidcErrInternal            = "oidc_internal"
+	ssoErrIdentifierDenied     = "sso_identifier_denied"
+	ssoErrProviderAlreadyBound = "sso_provider_already_bound"
 )
 
-// flow cookie 只随 /api/v1/auth/oidc 前缀回传，10 分钟内一次性有效。
+// flow cookie 只随各自回调前缀回传，10 分钟内一次性有效。
 const (
 	oidcFlowCookie = "omnistore_oidc_flow"
+	ssoFlowCookie  = "omnistore_sso_flow"
 	oidcFlowTTL    = 10 * time.Minute
 )
 
 type oidcFlow struct {
-	State string
-	Nonce string
-	Mode  string // login | bind
+	ProviderID string
+	State      string
+	Nonce      string
+	Mode       string // login | bind
 }
 
-// oidcEnabled 返回 SSO 是否启用（供免鉴权状态接口使用）。
+type cachedSSOClient struct {
+	fingerprint string
+	client      *sso.Client
+}
+
+// oidcEnabled 返回是否存在任意已启用的 SSO 提供商（供系统状态与认证状态接口使用）。
 func (s *Server) oidcEnabled() bool {
-	cfg, err := s.oidcSettings.Load()
-	return err == nil && cfg.Enabled
+	if s.ssoStore == nil {
+		return false
+	}
+	ok, err := s.ssoStore.HasAnyEnabled()
+	return err == nil && ok
 }
 
-// oidcClientFor 按配置指纹缓存 discovery/JWKS 客户端，避免每次登录重新发现。
-func (s *Server) oidcClientFor(cfg *oidc.Config) (*oidc.Client, error) {
-	fingerprint := strings.Join([]string{cfg.Issuer, cfg.ClientID, cfg.ClientSecret,
-		strings.Join(cfg.ScopesOrDefault(), ",")}, "|")
-	s.oidcMu.Lock()
-	defer s.oidcMu.Unlock()
-	if s.oidcClient != nil && s.oidcFingerprint == fingerprint {
-		return s.oidcClient, nil
+// publicSSOProviders 返回所有已启用提供商的公开展示列表（永远非 nil）。
+func (s *Server) publicSSOProviders() []sso.PublicProvider {
+	if s.ssoStore == nil {
+		return []sso.PublicProvider{}
 	}
-	client, err := oidc.NewClient(context.Background(), cfg)
+	list, err := s.ssoStore.ListPublicEnabled()
+	if err != nil || list == nil {
+		return []sso.PublicProvider{}
+	}
+	return list
+}
+
+// ssoClientFor 按提供商 ID 与配置指纹缓存协议客户端，避免每次登录重复 discovery。
+func (s *Server) ssoClientFor(p *sso.Provider) (*sso.Client, error) {
+	fingerprint := sso.ClientFingerprint(p)
+	s.ssoMu.Lock()
+	if cached, ok := s.ssoClients[p.ID]; ok && cached.client != nil && cached.fingerprint == fingerprint {
+		s.ssoMu.Unlock()
+		return cached.client, nil
+	}
+	s.ssoMu.Unlock()
+
+	client, err := sso.NewClient(context.Background(), p)
 	if err != nil {
 		return nil, err
 	}
-	s.oidcClient, s.oidcFingerprint = client, fingerprint
+	s.ssoMu.Lock()
+	if s.ssoClients == nil {
+		s.ssoClients = make(map[string]cachedSSOClient)
+	}
+	s.ssoClients[p.ID] = cachedSSOClient{fingerprint: fingerprint, client: client}
+	s.ssoMu.Unlock()
 	return client, nil
 }
 
-// --- 发起与回调（免鉴权，后端驱动 302 流程） ---
+func (s *Server) invalidateOIDCClient() {
+	s.ssoMu.Lock()
+	defer s.ssoMu.Unlock()
+	s.ssoClients = make(map[string]cachedSSOClient)
+}
 
-// handleOIDCLogin 发起 SSO 登录：写一次性 flow cookie 后 302 到 IdP 授权页。
-// ?mode=bind 为已登录用户的身份绑定流程。
-func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.oidcSettings.Load()
+func (s *Server) invalidateSSOClient(providerID string) {
+	s.ssoMu.Lock()
+	defer s.ssoMu.Unlock()
+	delete(s.ssoClients, providerID)
+}
+
+// --- 多提供商发起与回调（2.2.0：/api/v1/auth/sso/{id}/login & callback） ---
+
+func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
+	providerID := strings.TrimSpace(r.PathValue("id"))
+	mode := "login"
+	if r.URL.Query().Get("mode") == "bind" {
+		mode = "bind"
+	}
+
+	p, err := s.ssoStore.Get(providerID)
 	if err != nil {
+		if errors.Is(err, sso.ErrNotFound) {
+			s.ssoRedirectError(w, r, mode, false, oidcErrDisabled)
+			return
+		}
+		s.ssoRedirectError(w, r, mode, false, oidcErrInternal)
+		return
+	}
+	if !p.Enabled {
+		s.ssoRedirectError(w, r, mode, false, oidcErrDisabled)
+		return
+	}
+	if mode == "bind" {
+		cookie, err := r.Cookie(auth.SessionCookieName)
+		if err != nil {
+			s.oidcRedirectError(w, r, oidcErrBindRequiresLogin)
+			return
+		}
+		if _, _, err := s.sessions.Validate(cookie.Value); err != nil {
+			s.oidcRedirectError(w, r, oidcErrBindRequiresLogin)
+			return
+		}
+	}
+
+	client, err := s.ssoClientFor(p)
+	if err != nil {
+		s.ssoRedirectError(w, r, mode, false, oidcErrNotConfigured)
+		return
+	}
+
+	state := auth.NewRandomToken("", 16)
+	nonce := auth.NewRandomToken("", 16)
+	s.setSSOFlowCookie(w, oidcFlow{ProviderID: p.ID, State: state, Nonce: nonce, Mode: mode})
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, client.AuthURL(sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), state, nonce), http.StatusFound)
+}
+
+func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
+	providerID := strings.TrimSpace(r.PathValue("id"))
+	flow, ok := s.ssoFlowFrom(r)
+	if !ok {
+		s.oidcRedirectError(w, r, oidcErrStateMismatch)
+		return
+	}
+	s.clearSSOFlowCookie(w)
+
+	if flow.ProviderID != providerID || subtle.ConstantTimeCompare([]byte(flow.State), []byte(r.URL.Query().Get("state"))) != 1 {
+		s.ssoRedirectError(w, r, flow.Mode, false, oidcErrStateMismatch)
+		return
+	}
+	if r.URL.Query().Get("error") != "" {
+		s.ssoRedirectError(w, r, flow.Mode, false, oidcErrProviderDenied)
+		return
+	}
+
+	p, err := s.ssoStore.Get(providerID)
+	if err != nil || !p.Enabled {
+		s.ssoRedirectError(w, r, flow.Mode, false, oidcErrDisabled)
+		return
+	}
+	s.completeSSOCallback(w, r, p, sso.RedirectURI(s.cfg.Server.PublicURL, p.ID), flow.Nonce, flow.Mode, false)
+}
+
+// --- 2.1.0 兼容发起与回调（/api/v1/auth/oidc/login & callback） ---
+
+func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	p, err := s.ssoStore.GetLegacyDefault()
+	if err != nil {
+		if errors.Is(err, sso.ErrNotFound) {
+			s.oidcRedirectError(w, r, oidcErrDisabled)
+			return
+		}
 		s.oidcRedirectError(w, r, oidcErrInternal)
 		return
 	}
-	if !cfg.Enabled {
+	if !p.Enabled {
 		s.oidcRedirectError(w, r, oidcErrDisabled)
 		return
 	}
-	client, err := s.oidcClientFor(cfg)
+	client, err := s.ssoClientFor(p)
 	if err != nil {
 		s.oidcRedirectError(w, r, oidcErrNotConfigured)
 		return
@@ -105,17 +223,12 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 
 	state := auth.NewRandomToken("", 16)
 	nonce := auth.NewRandomToken("", 16)
-	s.setOIDCFlowCookie(w, oidcFlow{State: state, Nonce: nonce, Mode: mode})
+	s.setOIDCFlowCookie(w, oidcFlow{ProviderID: p.ID, State: state, Nonce: nonce, Mode: mode})
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, client.AuthURL(oidc.RedirectURI(s.cfg.Server.PublicURL), state, nonce), http.StatusFound)
 }
 
-// handleOIDCCallback 完成 SSO 登录：校验 state/nonce → 换取并验证 ID token →
-// 用户映射 → 建立本地 Session → 302 回应用。所有失败统一跳登录页 sso_error。
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
-	ip := s.proxy.ClientIP(r)
-	ua := r.UserAgent()
-
 	flow, ok := s.oidcFlowFrom(r)
 	if !ok {
 		s.oidcRedirectError(w, r, oidcErrStateMismatch)
@@ -123,27 +236,32 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearOIDCFlowCookie(w)
 
-	// state 必须与发起时写入 cookie 的随机值一致，防止伪造回调。
 	if subtle.ConstantTimeCompare([]byte(flow.State), []byte(r.URL.Query().Get("state"))) != 1 {
 		s.oidcRedirectError(w, r, oidcErrStateMismatch)
 		return
 	}
-	// IdP 侧拒绝（如用户取消授权）不算认证失败，不消耗限流额度。
 	if r.URL.Query().Get("error") != "" {
 		s.oidcRedirectError(w, r, oidcErrProviderDenied)
 		return
 	}
 
-	cfg, err := s.oidcSettings.Load()
-	if err != nil || !cfg.Enabled {
+	p, err := s.ssoStore.GetLegacyDefault()
+	if err != nil || !p.Enabled {
 		s.oidcRedirectError(w, r, oidcErrDisabled)
 		return
 	}
+	s.completeSSOCallback(w, r, p, oidc.RedirectURI(s.cfg.Server.PublicURL), flow.Nonce, flow.Mode, true)
+}
 
-	// IP 维度限流与密码登录共享额度：Begin 预占，成功释放，失败自然过期。
+// completeSSOCallback 是 OIDC 与 OAuth2 回调的统一核心管线：
+// 限流 → 授权码交换 → 标识符正则过滤 → 绑定或登录解析 → 建立会话 / 跳转。
+func (s *Server) completeSSOCallback(w http.ResponseWriter, r *http.Request, p *sso.Provider, redirectURI, expectedNonce, mode string, legacyRedirect bool) {
+	ip := s.proxy.ClientIP(r)
+	ua := r.UserAgent()
+
 	attempt, _, allowed := s.loginLimiter.Begin(ip, "")
 	if !allowed {
-		s.oidcRedirectError(w, r, oidcErrRateLimited)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, oidcErrRateLimited)
 		return
 	}
 	finished := false
@@ -153,49 +271,71 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	client, err := s.oidcClientFor(cfg)
+	client, err := s.ssoClientFor(p)
 	if err != nil {
 		finished = true
 		s.oidcAuditFailure(nil, "oidc_login_failed", ip, ua, oidcErrNotConfigured)
-		s.oidcRedirectError(w, r, oidcErrNotConfigured)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, oidcErrNotConfigured)
 		return
 	}
 
-	claims, err := client.Exchange(r.Context(), r.URL.Query().Get("code"),
-		oidc.RedirectURI(s.cfg.Server.PublicURL), flow.Nonce)
+	claims, err := client.Exchange(r.Context(), r.URL.Query().Get("code"), redirectURI, expectedNonce)
 	if err != nil {
 		finished = true
 		s.oidcAuditFailure(nil, "oidc_login_failed", ip, ua, oidcErrExchangeFailed)
-		s.oidcRedirectError(w, r, oidcErrExchangeFailed)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, oidcErrExchangeFailed)
 		return
 	}
 
-	if flow.Mode == "bind" {
+	// 可选标识符正则过滤（对登录与绑定统一生效）。
+	if ok, fErr := p.CheckIdentifierFilter(claims.Identifier); fErr != nil || !ok {
 		finished = true
-		s.finishOIDCBind(w, r, claims)
+		action := "oidc_login_failed"
+		if mode == "bind" {
+			action = "oidc_bind_failed"
+		}
+		s.oidcAuditFailure(nil, action, ip, ua, ssoErrIdentifierDenied)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, ssoErrIdentifierDenied)
 		return
 	}
 
-	u, errCode := s.resolveOIDCUser(cfg, strings.TrimSpace(cfg.Issuer), claims)
+	identityInput := users.SSOIdentityInput{
+		ProviderID:         p.ID,
+		Issuer:             claims.Issuer,
+		Subject:            claims.Subject,
+		ExternalIdentifier: claims.Identifier,
+		ExternalEmail:      claims.Email,
+		AvatarURL:          claims.AvatarURL,
+	}
+
+	if mode == "bind" {
+		finished = true
+		s.finishSSOBind(w, r, p, identityInput, legacyRedirect)
+		return
+	}
+
+	u, errCode := s.resolveSSOUser(p, claims, identityInput)
 	if errCode != "" {
 		finished = true
 		s.oidcAuditFailure(nil, "oidc_login_failed", ip, ua, errCode)
-		s.oidcRedirectError(w, r, errCode)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, errCode)
 		return
 	}
 	if u.IsDisabled {
 		finished = true
 		s.oidcAuditFailure(&u.ID, "oidc_login_failed", ip, ua, oidcErrAccountDisabled)
-		s.oidcRedirectError(w, r, oidcErrAccountDisabled)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, oidcErrAccountDisabled)
 		return
 	}
+
+	_ = s.users.SyncSSOProfile(u.ID, identityInput)
 
 	sessionID, _, err := s.sessions.Create(u.ID, ua, ip)
 	if err != nil {
 		finished = true
-		s.logger.Error("创建 OIDC 登录会话失败", "user_id", u.ID, "err", err)
+		s.logger.Error("创建 SSO 登录会话失败", "provider", p.ID, "user_id", u.ID, "err", err)
 		s.oidcAuditFailure(&u.ID, "oidc_login_failed", ip, ua, oidcErrInternal)
-		s.oidcRedirectError(w, r, oidcErrInternal)
+		s.ssoRedirectError(w, r, mode, legacyRedirect, oidcErrInternal)
 		return
 	}
 	finished = true
@@ -210,11 +350,11 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/app", http.StatusFound)
 }
 
-// resolveOIDCUser 按映射优先级解析 IdP 身份对应的本地账号：
-// 已绑定 → 按用户名自动绑定（仅普通账号）→ JIT 建号 → 拒绝。
-// 返回空错误码表示成功。登录名一律取标准 OIDC 的 preferred_username。
-func (s *Server) resolveOIDCUser(cfg *oidc.Config, issuer string, claims *oidc.Claims) (*models.User, string) {
-	u, err := s.users.GetByOIDCIdentity(issuer, claims.Subject)
+// resolveSSOUser 按映射优先级解析外部身份对应的本地账号：
+// 1. user_sso_identities 已绑定 -> 2. 存量 users.(oidc_iss, oidc_sub) 惰性迁移 ->
+// 3. 按用户名自动绑定（仅普通账号且尚未绑定当前提供商） -> 4. JIT 自动建号 -> 5. 拒绝。
+func (s *Server) resolveSSOUser(p *sso.Provider, claims *sso.Claims, identity users.SSOIdentityInput) (*models.User, string) {
+	u, err := s.users.GetBySSOIdentity(p.ID, claims.Subject)
 	if err == nil {
 		return u, ""
 	}
@@ -222,12 +362,23 @@ func (s *Server) resolveOIDCUser(cfg *oidc.Config, issuer string, claims *oidc.C
 		return nil, oidcErrInternal
 	}
 
-	username := strings.TrimSpace(claims.PreferredUsername)
-	if cfg.AutoLinkUsername && username != "" {
-		if lu, err := s.users.GetByUsername(username); err == nil {
-			// 自动绑定仅限未绑定的普通账号：防止 IdP 侧同名账号抢占本地超管。
-			if lu.Role == models.RoleUser && lu.OIDCSubject == "" && !lu.IsDisabled {
-				if err := s.users.BindOIDC(lu.ID, issuer, claims.Subject); err == nil {
+	// 兼容 2.1.0 存量绑定（若测试或历史库仅写了 users.oidc_iss / oidc_sub）。
+	if p.Type == sso.TypeOIDC && p.Issuer != "" {
+		if legacyUser, lErr := s.users.GetByOIDCIdentity(p.Issuer, claims.Subject); lErr == nil {
+			_ = s.users.BindSSOIdentity(legacyUser.ID, identity)
+			return legacyUser, ""
+		} else if !errors.Is(lErr, users.ErrNotFound) {
+			return nil, oidcErrInternal
+		}
+	}
+
+	identifier := strings.TrimSpace(claims.Identifier)
+	if p.AutoLinkUsername && identifier != "" {
+		if lu, err := s.users.GetByUsername(identifier); err == nil {
+			// 自动绑定仅限普通账号且尚未绑定当前提供商：严禁自动绑定 super_admin。
+			hasBound, hErr := s.users.HasSSOIdentityForProvider(lu.ID, p.ID)
+			if hErr == nil && lu.Role == models.RoleUser && !lu.IsDisabled && !hasBound {
+				if err := s.users.BindSSOIdentity(lu.ID, identity); err == nil {
 					return lu, ""
 				}
 			}
@@ -235,19 +386,22 @@ func (s *Server) resolveOIDCUser(cfg *oidc.Config, issuer string, claims *oidc.C
 			return nil, oidcErrInternal
 		}
 	}
-	if cfg.AutoCreateUsers {
-		if username == "" {
-			// 标准 OIDC 登录名声明缺失：显式失败，由 IdP 侧修正，不做猜测回退。
+
+	if p.AutoCreateUsers {
+		if identifier == "" {
 			return nil, oidcErrUsernameMissing
 		}
-		normalized, err := users.NormalizeOIDCUsername(username)
+		normalized, err := users.NormalizeOIDCUsername(identifier)
 		if err != nil {
 			return nil, oidcErrUsernameInvalid
 		}
-		created, err := s.users.CreateOIDCUser(normalized, claims.Name, claims.Email, issuer, claims.Subject)
+		created, err := s.users.CreateSSOUser(normalized, claims.DisplayName, claims.Email, claims.AvatarURL, identity)
 		if err != nil {
 			if errors.Is(err, users.ErrUsernameTaken) {
 				return nil, oidcErrUsernameConflict
+			}
+			if errors.Is(err, users.ErrOIDCIdentityTaken) {
+				return nil, oidcErrIdentityTaken
 			}
 			return nil, oidcErrInternal
 		}
@@ -256,45 +410,44 @@ func (s *Server) resolveOIDCUser(cfg *oidc.Config, issuer string, claims *oidc.C
 	return nil, oidcErrIdentityUnbound
 }
 
-// finishOIDCBind 把 IdP 身份绑定到当前登录用户（幂等）。
-func (s *Server) finishOIDCBind(w http.ResponseWriter, r *http.Request, claims *oidc.Claims) {
+func (s *Server) finishSSOBind(w http.ResponseWriter, r *http.Request, p *sso.Provider, identity users.SSOIdentityInput, legacyRedirect bool) {
 	ip, ua := s.proxy.ClientIP(r), r.UserAgent()
 	bindFail := func(code string) {
 		s.oidcAuditFailure(nil, "oidc_bind_failed", ip, ua, code)
-		s.oidcRedirectError(w, r, code)
+		s.ssoRedirectError(w, r, "bind", legacyRedirect, code)
 	}
 
 	cookie, err := r.Cookie(auth.SessionCookieName)
 	if err != nil {
-		bindFail(oidcErrBindRequiresLogin)
+		s.oidcAuditFailure(nil, "oidc_bind_failed", ip, ua, oidcErrBindRequiresLogin)
+		s.oidcRedirectError(w, r, oidcErrBindRequiresLogin)
 		return
 	}
 	current, _, err := s.sessions.Validate(cookie.Value)
 	if err != nil {
-		bindFail(oidcErrBindRequiresLogin)
-		return
-	}
-	cfg, err := s.oidcSettings.Load()
-	if err != nil || !cfg.Enabled {
-		bindFail(oidcErrDisabled)
+		s.oidcAuditFailure(nil, "oidc_bind_failed", ip, ua, oidcErrBindRequiresLogin)
+		s.oidcRedirectError(w, r, oidcErrBindRequiresLogin)
 		return
 	}
 
-	issuer := strings.TrimSpace(cfg.Issuer)
-	existing, err := s.users.GetByOIDCIdentity(issuer, claims.Subject)
-	if err != nil && !errors.Is(err, users.ErrNotFound) {
-		bindFail(oidcErrInternal)
-		return
-	}
-	if err == nil && existing.ID != current.ID {
-		bindFail(oidcErrIdentityTaken)
-		return
-	}
-	if err != nil {
-		if err := s.users.BindOIDC(current.ID, issuer, claims.Subject); err != nil {
+	// 检查存量 users.(oidc_iss, oidc_sub) 是否已被其他账号占用（兼容 2.1.0 直接写列场景）。
+	if p.Type == sso.TypeOIDC && p.Issuer != "" {
+		if legacyOwner, lErr := s.users.GetByOIDCIdentity(p.Issuer, identity.Subject); lErr == nil && legacyOwner.ID != current.ID {
 			bindFail(oidcErrIdentityTaken)
 			return
 		}
+	}
+
+	if err := s.users.BindSSOIdentity(current.ID, identity); err != nil {
+		switch {
+		case errors.Is(err, users.ErrOIDCIdentityTaken):
+			bindFail(oidcErrIdentityTaken)
+		case errors.Is(err, users.ErrSSOProviderBound):
+			bindFail(ssoErrProviderAlreadyBound)
+		default:
+			bindFail(oidcErrInternal)
+		}
+		return
 	}
 	s.audit.Log(audit.Entry{
 		ActorType: audit.ActorUser, ActorUserID: &current.ID,
@@ -302,10 +455,241 @@ func (s *Server) finishOIDCBind(w http.ResponseWriter, r *http.Request, claims *
 		IPAddress: ip, UserAgent: ua, Status: audit.StatusSuccess,
 	})
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, "/app/settings?section=profile&sso_bound=1", http.StatusFound)
+	target := "/app/settings?section=profile&sso_bound=1&provider=" + url.QueryEscape(p.ID)
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
-// --- 管理员：SSO 配置 ---
+// --- 管理员：多提供商 SSO 管理（2.2.0） ---
+
+type ssoProviderResponse struct {
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Type             string    `json:"type"`
+	Template         string    `json:"template"`
+	Enabled          bool      `json:"enabled"`
+	Issuer           string    `json:"issuer"`
+	ClientID         string    `json:"client_id"`
+	HasSecret        bool      `json:"has_secret"`
+	AuthURL          string    `json:"auth_url"`
+	TokenURL         string    `json:"token_url"`
+	UserInfoURL      string    `json:"user_info_url"`
+	Scopes           []string  `json:"scopes"`
+	IdentifierField  string    `json:"identifier_field"`
+	DisplayNameField string    `json:"display_name_field"`
+	EmailField       string    `json:"email_field"`
+	AvatarField      string    `json:"avatar_field"`
+	IdentifierFilter string    `json:"identifier_filter"`
+	AutoLinkUsername bool      `json:"auto_link_username"`
+	AutoCreateUsers  bool      `json:"auto_create_users"`
+	SortOrder        int       `json:"sort_order"`
+	RedirectURI      string    `json:"redirect_uri"`
+	BoundCount       int       `json:"bound_count"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+func (s *Server) toSSOProviderResponse(p *sso.Provider, boundCount int) ssoProviderResponse {
+	scopes := p.Scopes
+	if scopes == nil {
+		scopes = []string{}
+	}
+	return ssoProviderResponse{
+		ID:               p.ID,
+		Name:             p.Name,
+		Type:             p.Type,
+		Template:         p.Template,
+		Enabled:          p.Enabled,
+		Issuer:           p.Issuer,
+		ClientID:         p.ClientID,
+		HasSecret:        p.ClientSecret != "",
+		AuthURL:          p.AuthURL,
+		TokenURL:         p.TokenURL,
+		UserInfoURL:      p.UserInfoURL,
+		Scopes:           scopes,
+		IdentifierField:  p.IdentifierField,
+		DisplayNameField: p.DisplayNameField,
+		EmailField:       p.EmailField,
+		AvatarField:      p.AvatarField,
+		IdentifierFilter: p.IdentifierFilter,
+		AutoLinkUsername: p.AutoLinkUsername,
+		AutoCreateUsers:  p.AutoCreateUsers,
+		SortOrder:        p.SortOrder,
+		RedirectURI:      sso.RedirectURI(s.cfg.Server.PublicURL, p.ID),
+		BoundCount:       boundCount,
+		CreatedAt:        p.CreatedAt,
+		UpdatedAt:        p.UpdatedAt,
+	}
+}
+
+type ssoProviderInput struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"`
+	Template         string   `json:"template"`
+	Enabled          bool     `json:"enabled"`
+	Issuer           string   `json:"issuer"`
+	ClientID         string   `json:"client_id"`
+	ClientSecret     string   `json:"client_secret"`
+	AuthURL          string   `json:"auth_url"`
+	TokenURL         string   `json:"token_url"`
+	UserInfoURL      string   `json:"user_info_url"`
+	Scopes           []string `json:"scopes"`
+	IdentifierField  string   `json:"identifier_field"`
+	DisplayNameField string   `json:"display_name_field"`
+	EmailField       string   `json:"email_field"`
+	AvatarField      string   `json:"avatar_field"`
+	IdentifierFilter string   `json:"identifier_filter"`
+	AutoLinkUsername bool     `json:"auto_link_username"`
+	AutoCreateUsers  bool     `json:"auto_create_users"`
+	SortOrder        int      `json:"sort_order"`
+}
+
+func (in *ssoProviderInput) toModel() *sso.Provider {
+	return &sso.Provider{
+		ID:               in.ID,
+		Name:             in.Name,
+		Type:             in.Type,
+		Template:         in.Template,
+		Enabled:          in.Enabled,
+		Issuer:           in.Issuer,
+		ClientID:         in.ClientID,
+		ClientSecret:     in.ClientSecret,
+		AuthURL:          in.AuthURL,
+		TokenURL:         in.TokenURL,
+		UserInfoURL:      in.UserInfoURL,
+		Scopes:           in.Scopes,
+		IdentifierField:  in.IdentifierField,
+		DisplayNameField: in.DisplayNameField,
+		EmailField:       in.EmailField,
+		AvatarField:      in.AvatarField,
+		IdentifierFilter: in.IdentifierFilter,
+		AutoLinkUsername: in.AutoLinkUsername,
+		AutoCreateUsers:  in.AutoCreateUsers,
+		SortOrder:        in.SortOrder,
+	}
+}
+
+func (s *Server) handleAdminListSSOProviders(w http.ResponseWriter, r *http.Request) {
+	list, err := s.ssoStore.List()
+	if err != nil {
+		WriteError(w, r, CodeInternalError, "读取 SSO 提供商失败", nil)
+		return
+	}
+	counts, err := s.ssoStore.BoundCounts()
+	if err != nil {
+		WriteError(w, r, CodeInternalError, "统计 SSO 绑定数失败", nil)
+		return
+	}
+	items := make([]ssoProviderResponse, 0, len(list))
+	for _, p := range list {
+		items = append(items, s.toSSOProviderResponse(p, counts[p.ID]))
+	}
+	WriteData(w, r, map[string]any{
+		"items":      items,
+		"total":      len(items),
+		"public_url": strings.TrimRight(s.cfg.Server.PublicURL, "/"),
+	})
+}
+
+func (s *Server) handleAdminCreateSSOProvider(w http.ResponseWriter, r *http.Request) {
+	var req ssoProviderInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	created, err := s.ssoStore.Create(req.toModel())
+	if err != nil {
+		if errors.Is(err, sso.ErrAlreadyExists) {
+			WriteError(w, r, CodeConflict, err.Error(), nil)
+			return
+		}
+		WriteError(w, r, CodeValidationError, err.Error(), nil)
+		return
+	}
+	s.invalidateSSOClient(created.ID)
+	s.adminAudit(r, "create_sso_provider", audit.StatusSuccess, "")
+	WriteData(w, r, s.toSSOProviderResponse(created, 0))
+}
+
+func (s *Server) handleAdminUpdateSSOProvider(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req ssoProviderInput
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	updated, err := s.ssoStore.Update(id, req.toModel())
+	if err != nil {
+		if errors.Is(err, sso.ErrNotFound) {
+			WriteError(w, r, CodeFileNotFound, err.Error(), nil)
+			return
+		}
+		WriteError(w, r, CodeValidationError, err.Error(), nil)
+		return
+	}
+	s.invalidateSSOClient(updated.ID)
+	counts, _ := s.ssoStore.BoundCounts()
+	s.adminAudit(r, "update_sso_provider", audit.StatusSuccess, "")
+	WriteData(w, r, s.toSSOProviderResponse(updated, counts[updated.ID]))
+}
+
+func (s *Server) handleAdminDeleteSSOProvider(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.ssoStore.Delete(id); err != nil {
+		if errors.Is(err, sso.ErrNotFound) {
+			WriteError(w, r, CodeFileNotFound, err.Error(), nil)
+			return
+		}
+		WriteError(w, r, CodeInternalError, "删除 SSO 提供商失败", nil)
+		return
+	}
+	s.invalidateSSOClient(id)
+	s.adminAudit(r, "delete_sso_provider", audit.StatusSuccess, "")
+	WriteData(w, r, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminTestSSOProvider(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ProviderID  string `json:"provider_id"`
+		Type        string `json:"type"`
+		Issuer      string `json:"issuer"`
+		AuthURL     string `json:"auth_url"`
+		TokenURL    string `json:"token_url"`
+		UserInfoURL string `json:"user_info_url"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	p := &sso.Provider{
+		Type:        req.Type,
+		Issuer:      req.Issuer,
+		AuthURL:     req.AuthURL,
+		TokenURL:    req.TokenURL,
+		UserInfoURL: req.UserInfoURL,
+	}
+	if pid := strings.TrimSpace(req.ProviderID); pid != "" {
+		if stored, err := s.ssoStore.Get(pid); err == nil {
+			if p.Type == "" {
+				p.Type = stored.Type
+			}
+			if p.Issuer == "" {
+				p.Issuer = stored.Issuer
+			}
+			if p.AuthURL == "" {
+				p.AuthURL = stored.AuthURL
+			}
+			if p.TokenURL == "" {
+				p.TokenURL = stored.TokenURL
+			}
+			if p.UserInfoURL == "" {
+				p.UserInfoURL = stored.UserInfoURL
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	WriteData(w, r, sso.Probe(ctx, p))
+}
+
+// --- 2.1.0 管理员单 OIDC 兼容接口 ---
 
 type oidcConfigResponse struct {
 	Enabled          bool     `json:"enabled"`
@@ -337,7 +721,6 @@ func (s *Server) handleAdminGetOIDC(w http.ResponseWriter, r *http.Request) {
 	WriteData(w, r, s.oidcConfigResponse(cfg))
 }
 
-// handleAdminSetOIDC 保存 SSO 配置；client_secret 留空表示保留原值（只写不读）。
 func (s *Server) handleAdminSetOIDC(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled          bool     `json:"enabled"`
@@ -383,7 +766,6 @@ func (s *Server) handleAdminSetOIDC(w http.ResponseWriter, r *http.Request) {
 	WriteData(w, r, s.oidcConfigResponse(cfg))
 }
 
-// handleAdminTestOIDC 对尚未保存的 issuer 做 discovery 连通性检查。
 func (s *Server) handleAdminTestOIDC(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Issuer string `json:"issuer"`
@@ -402,19 +784,87 @@ func (s *Server) handleAdminTestOIDC(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	authorization, token, err := oidc.Probe(ctx, issuer)
-	if err != nil {
-		WriteData(w, r, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	WriteData(w, r, map[string]any{"ok": true, "authorization_endpoint": authorization, "token_endpoint": token})
+	WriteData(w, r, sso.Probe(ctx, &sso.Provider{Type: sso.TypeOIDC, Issuer: issuer}))
 }
 
-// --- 解除绑定 ---
+// --- 用户自助与管理员多提供商绑定/解绑 ---
 
-// handleUnbindMyOIDC 用户自助解绑。需确认当前密码，防止会话被劫持后恶意解绑；
-// 未设置本地密码的 SSO 建号账号拒绝（本地密码只能由管理员经 CLI 设置），
-// 避免解绑后无法再登录。
+func (s *Server) handleListMySSOIdentities(w http.ResponseWriter, r *http.Request) {
+	u := CurrentUser(r.Context())
+	identities, err := s.users.ListSSOIdentities(u.ID)
+	if err != nil {
+		WriteError(w, r, CodeInternalError, "查询 SSO 绑定失败", nil)
+		return
+	}
+	hasPassword, err := s.users.HasPassword(u.ID)
+	if err != nil {
+		WriteError(w, r, CodeInternalError, "查询账号密码状态失败", nil)
+		return
+	}
+	WriteData(w, r, map[string]any{
+		"has_password": hasPassword,
+		"providers":    s.publicSSOProviders(),
+		"identities":   identities,
+	})
+}
+
+// handleUnbindMySSOIdentity 解除当前用户的单个 SSO 提供商绑定。
+// 若账号设置了本地密码，需校验密码；若无本地密码，只有在仍保留至少一个其他 SSO 身份时才允许解绑。
+func (s *Server) handleUnbindMySSOIdentity(w http.ResponseWriter, r *http.Request) {
+	providerID := strings.TrimSpace(r.PathValue("provider_id"))
+	var req struct {
+		Password string `json:"password"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	u := CurrentUser(r.Context())
+	hash, err := s.users.PasswordHashByID(u.ID)
+	if err != nil {
+		s.writeUserError(w, r, err)
+		return
+	}
+	if hash != "" {
+		if !auth.VerifyPassword(hash, req.Password) {
+			s.audit.Log(audit.Entry{
+				ActorType: audit.ActorUser, ActorUserID: &u.ID,
+				EntryType: audit.EntryWeb, Action: "oidc_unbind",
+				IPAddress: s.proxy.ClientIP(r), UserAgent: r.UserAgent(),
+				Status: audit.StatusFailed, ErrorCode: CodeUnauthorized,
+			})
+			WriteError(w, r, CodeForbidden, "密码错误", nil)
+			return
+		}
+	} else {
+		count, err := s.users.CountSSOIdentities(u.ID)
+		if err != nil {
+			WriteError(w, r, CodeInternalError, "查询 SSO 绑定数量失败", nil)
+			return
+		}
+		if count <= 1 {
+			WriteError(w, r, CodeValidationError, "当前账号未设置本地密码，不能解绑最后一个 SSO 身份；请先联系管理员设置密码或绑定其他 SSO", nil)
+			return
+		}
+	}
+
+	if err := s.users.UnbindSSOIdentity(u.ID, providerID); err != nil {
+		if errors.Is(err, users.ErrSSOIdentityNotFound) {
+			WriteError(w, r, CodeFileNotFound, err.Error(), nil)
+			return
+		}
+		s.writeUserError(w, r, err)
+		return
+	}
+	s.audit.Log(audit.Entry{
+		ActorType: audit.ActorUser, ActorUserID: &u.ID,
+		EntryType: audit.EntryWeb, Action: "oidc_unbind",
+		IPAddress: s.proxy.ClientIP(r), UserAgent: r.UserAgent(), Status: audit.StatusSuccess,
+	})
+	WriteData(w, r, map[string]any{"ok": true})
+}
+
 func (s *Server) handleUnbindMyOIDC(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
@@ -472,12 +922,61 @@ func (s *Server) handleAdminUnbindOIDC(w http.ResponseWriter, r *http.Request) {
 	WriteData(w, r, map[string]any{"ok": true})
 }
 
+func (s *Server) handleAdminUnbindSSOIdentity(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		WriteError(w, r, CodeFileNotFound, "用户不存在", nil)
+		return
+	}
+	providerID := strings.TrimSpace(r.PathValue("provider_id"))
+	if err := s.users.UnbindSSOIdentity(id, providerID); err != nil {
+		if errors.Is(err, users.ErrSSOIdentityNotFound) {
+			WriteError(w, r, CodeFileNotFound, err.Error(), nil)
+			return
+		}
+		s.writeUserError(w, r, err)
+		return
+	}
+	s.adminAudit(r, "unbind_oidc", audit.StatusSuccess, "")
+	WriteData(w, r, map[string]any{"ok": true})
+}
+
 // --- 内部辅助 ---
 
-func (s *Server) invalidateOIDCClient() {
-	s.oidcMu.Lock()
-	defer s.oidcMu.Unlock()
-	s.oidcClient, s.oidcFingerprint = nil, ""
+func (s *Server) setSSOFlowCookie(w http.ResponseWriter, flow oidcFlow) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ssoFlowCookie,
+		Value:    flow.ProviderID + "." + flow.State + "." + flow.Nonce + "." + flow.Mode,
+		Path:     "/api/v1/auth/sso",
+		MaxAge:   int(oidcFlowTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.cfg.Security.CookieSecure,
+	})
+}
+
+func (s *Server) ssoFlowFrom(r *http.Request) (oidcFlow, bool) {
+	cookie, err := r.Cookie(ssoFlowCookie)
+	if err != nil {
+		return oidcFlow{}, false
+	}
+	parts := strings.Split(cookie.Value, ".")
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return oidcFlow{}, false
+	}
+	mode := parts[3]
+	if mode != "login" && mode != "bind" {
+		return oidcFlow{}, false
+	}
+	return oidcFlow{ProviderID: parts[0], State: parts[1], Nonce: parts[2], Mode: mode}, true
+}
+
+func (s *Server) clearSSOFlowCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: ssoFlowCookie, Value: "", Path: "/api/v1/auth/sso",
+		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: s.cfg.Security.CookieSecure,
+	})
 }
 
 func (s *Server) setOIDCFlowCookie(w http.ResponseWriter, flow oidcFlow) {
@@ -528,5 +1027,19 @@ func (s *Server) oidcAuditFailure(userID *int64, action, ip, ua, errorCode strin
 // oidcRedirectError 统一失败出口：302 回登录页并携带 sso_error 码。
 func (s *Server) oidcRedirectError(w http.ResponseWriter, r *http.Request, code string) {
 	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(code), http.StatusFound)
+}
+
+// ssoRedirectError 在新多提供商绑定流程且用户已登录时回跳个人资料页，其余场景回登录页。
+func (s *Server) ssoRedirectError(w http.ResponseWriter, r *http.Request, mode string, legacyRedirect bool, code string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !legacyRedirect && mode == "bind" {
+		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
+			if _, _, vErr := s.sessions.Validate(cookie.Value); vErr == nil {
+				http.Redirect(w, r, "/app/settings?section=profile&sso_error="+url.QueryEscape(code), http.StatusFound)
+				return
+			}
+		}
+	}
 	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(code), http.StatusFound)
 }

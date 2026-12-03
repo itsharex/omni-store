@@ -130,3 +130,102 @@ func TestCreateOIDCUserDuplicateUsername(t *testing.T) {
 		t.Fatalf("JIT on taken identity error=%v want ErrOIDCIdentityTaken", err)
 	}
 }
+
+func TestMultiProviderSSOIdentitiesAndAvatar(t *testing.T) {
+	service := newOIDCService(t)
+	for _, p := range []struct{ id, name, typ string }{
+		{"casdoor", "Casdoor", "oidc"},
+		{"github", "GitHub", "oauth2"},
+	} {
+		if _, err := service.db.Exec(`INSERT INTO sso_providers
+		  (id, name, type, template, enabled, created_at, updated_at)
+		  VALUES (?, ?, ?, ?, 1, datetime('now'), datetime('now'))`, p.id, p.name, p.typ, p.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// JIT 创建用户带头像与首个绑定。
+	u, err := service.CreateSSOUser("octo", "Octo", "octo@example.com", "https://cdn.example.com/1.png", SSOIdentityInput{
+		ProviderID:         "github",
+		Issuer:             "github",
+		Subject:            "gh-42",
+		ExternalIdentifier: "octocat",
+		ExternalEmail:      "octo@example.com",
+		AvatarURL:          "https://cdn.example.com/1.png",
+	})
+	if err != nil {
+		t.Fatalf("CreateSSOUser: %v", err)
+	}
+	if !u.SSOBound || u.AvatarURL != "https://cdn.example.com/1.png" {
+		t.Fatalf("unexpected sso user: %+v", u)
+	}
+
+	// 同一用户再绑定第二个提供商 Casdoor。
+	if err := service.BindSSOIdentity(u.ID, SSOIdentityInput{
+		ProviderID:         "casdoor",
+		Issuer:             "https://casdoor.test",
+		Subject:            "cd-99",
+		ExternalIdentifier: "octo",
+		ExternalEmail:      "octo@corp.test",
+	}); err != nil {
+		t.Fatalf("BindSSOIdentity second provider: %v", err)
+	}
+
+	list, err := service.ListSSOIdentities(u.ID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListSSOIdentities len=%d err=%v want 2", len(list), err)
+	}
+
+	// 同一提供商不能重复绑定另一个外部主体。
+	if err := service.BindSSOIdentity(u.ID, SSOIdentityInput{
+		ProviderID: "github",
+		Subject:    "gh-other",
+	}); !errors.Is(err, ErrSSOProviderBound) {
+		t.Fatalf("expected ErrSSOProviderBound, got %v", err)
+	}
+
+	// 其他用户不能抢占已被绑定的 (provider_id, subject)。
+	other, err := service.Create("bob", "Bob", "bob-password-1", models.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.BindSSOIdentity(other.ID, SSOIdentityInput{
+		ProviderID: "github",
+		Subject:    "gh-42",
+	}); !errors.Is(err, ErrOIDCIdentityTaken) {
+		t.Fatalf("expected ErrOIDCIdentityTaken, got %v", err)
+	}
+
+	// 刷新头像与批量查询。
+	if err := service.SyncSSOProfile(u.ID, SSOIdentityInput{
+		ProviderID:         "github",
+		Subject:            "gh-42",
+		ExternalIdentifier: "octocat-new",
+		AvatarURL:          "https://cdn.example.com/2.png",
+	}); err != nil {
+		t.Fatalf("SyncSSOProfile: %v", err)
+	}
+	reloaded, err := service.GetByID(u.ID)
+	if err != nil || reloaded.AvatarURL != "https://cdn.example.com/2.png" {
+		t.Fatalf("expected updated avatar, got %+v %v", reloaded, err)
+	}
+	byUsers, err := service.ListSSOIdentitiesByUsers([]int64{u.ID, other.ID})
+	if err != nil || len(byUsers[u.ID]) != 2 || len(byUsers[other.ID]) != 0 {
+		t.Fatalf("unexpected batch identities: %+v err=%v", byUsers, err)
+	}
+
+	// 解绑一个后仍保持 SSOBound = true；全部解绑后为 false。
+	if err := service.UnbindSSOIdentity(u.ID, "github"); err != nil {
+		t.Fatalf("UnbindSSOIdentity github: %v", err)
+	}
+	if c, err := service.CountSSOIdentities(u.ID); err != nil || c != 1 {
+		t.Fatalf("count=%d err=%v want 1", c, err)
+	}
+	if err := service.UnbindSSOIdentity(u.ID, "casdoor"); err != nil {
+		t.Fatalf("UnbindSSOIdentity casdoor: %v", err)
+	}
+	reloaded2, err := service.GetByID(u.ID)
+	if err != nil || reloaded2.SSOBound {
+		t.Fatalf("expected SSOBound=false after unbinding all, got %+v err=%v", reloaded2, err)
+	}
+}
