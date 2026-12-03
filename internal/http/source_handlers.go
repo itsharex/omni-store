@@ -123,8 +123,8 @@ func (s *Server) handleAdminReconcileSource(w http.ResponseWriter, r *http.Reque
 		s.writeSourceError(w, r, err)
 		return
 	}
-	release := s.files.LockQuotaUpdate(src.Key)
-	defer release()
+	// ReconcileSource 内部按批次提交台账并自行加锁校准 source_usage，
+	// 外层不得重复持有 quotaLockKey，否则会与 CalibrateStorageUsage 自死锁。
 	result, err := s.files.ReconcileSource(src)
 	if err != nil {
 		s.adminAudit(r, "reconcile_source", audit.StatusFailed, CodeInternalError)
@@ -255,6 +255,7 @@ func (s *Server) handleAdminRebindRoot(w http.ResponseWriter, r *http.Request) {
 		s.writeSourceError(w, r, err)
 		return
 	}
+	s.files.InvalidateSourceUsage(src.ID)
 	s.adminAudit(r, "rebind_source_root", audit.StatusSuccess, req.RootPath)
 	WriteData(w, r, src)
 }

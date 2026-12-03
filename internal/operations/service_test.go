@@ -121,3 +121,38 @@ func TestRunIntegrityCheckAndCleanup(t *testing.T) {
 		t.Fatalf("cleanup=%+v", result)
 	}
 }
+
+func TestGetStatusDetectsOutOfBandDiskDrift(t *testing.T) {
+	service, _, source, fileService := newOperationsFixture(t)
+
+	if _, _, err := fileService.Upload(source, "", "tracked.txt", strings.NewReader("12345"), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fileService.StorageUsage(source); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an out-of-band file added directly on disk after source_usage cache was populated.
+	driftPayload := "out-of-band-disk-drift-payload"
+	if err := os.WriteFile(filepath.Join(source.RootPath, "drift.txt"), []byte(driftPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := service.GetStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sourceHealth *SourceHealth
+	for i := range status.Sources {
+		if status.Sources[i].Key == source.Key {
+			sourceHealth = &status.Sources[i]
+		}
+	}
+	if sourceHealth == nil {
+		t.Fatalf("source %q not found in status", source.Key)
+	}
+	wantUsage := int64(5 + len(driftPayload))
+	if sourceHealth.LedgerBytes != 5 || sourceHealth.UsageBytes != wantUsage {
+		t.Fatalf("expected ledger=5 usage=%d after disk drift, got ledger=%d usage=%d",
+			wantUsage, sourceHealth.LedgerBytes, sourceHealth.UsageBytes)
+	}
+}

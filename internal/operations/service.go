@@ -178,7 +178,8 @@ func (s *Service) fillSources(status *Status) error {
 			health.RootIssue = "源根路径解析失败"
 		}
 		if health.RootAccessible {
-			if usage, usageErr := s.files.StorageUsage(src); usageErr == nil {
+			// 运维健康快照需反映真实磁盘状态以识别盘外修改漂移，同时顺带刷新增量缓存。
+			if usage, usageErr := s.files.CalibrateStorageUsage(src); usageErr == nil {
 				health.UsageBytes = usage
 			} else {
 				health.RootIssue = "物理用量统计失败"

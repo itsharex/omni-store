@@ -460,3 +460,76 @@ func serveSourceCreateRequest(t *testing.T, server *Server, root string, importE
 	server.handleAdminCreateSource(recorder, req)
 	return recorder
 }
+
+func TestHandleAdminReconcileAndRebindRootRefreshUsage(t *testing.T) {
+	server, _, base := newSourceCreateHandlerServer(t)
+	rootA := filepath.Join(base, "reconcile-root-a")
+	rootB := filepath.Join(base, "reconcile-root-b")
+	if err := os.MkdirAll(rootA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source, err := server.sources.Create(sources.CreateInput{Name: "reconcile-source", RootPath: rootA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := "reconcile-payload-bytes"
+	if err := os.WriteFile(filepath.Join(rootA, "outside.txt"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	admin := &models.User{ID: 1, Role: models.RoleSuperAdmin}
+	reconcileReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/sources/"+source.Key+"/reconcile", nil)
+	reconcileReq.SetPathValue("key", source.Key)
+	reconcileReq = reconcileReq.WithContext(context.WithValue(reconcileReq.Context(), currentUserKey, admin))
+	reconcileRec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		server.handleAdminReconcileSource(reconcileRec, reconcileReq)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleAdminReconcileSource deadlocked")
+	}
+	if reconcileRec.Code != http.StatusOK {
+		t.Fatalf("reconcile status=%d body=%s", reconcileRec.Code, reconcileRec.Body.String())
+	}
+	usageAfterReconcile, err := server.files.StorageUsage(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageAfterReconcile != int64(len(payload)) {
+		t.Fatalf("usage after reconcile=%d want %d", usageAfterReconcile, len(payload))
+	}
+
+	rebindBody, err := json.Marshal(map[string]string{"root_path": rootB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/sources/"+source.Key+"/rebind-root", strings.NewReader(string(rebindBody)))
+	rebindReq.Header.Set("Content-Type", "application/json")
+	rebindReq.SetPathValue("key", source.Key)
+	rebindReq = rebindReq.WithContext(context.WithValue(rebindReq.Context(), currentUserKey, admin))
+	rebindRec := httptest.NewRecorder()
+	server.handleAdminRebindRoot(rebindRec, rebindReq)
+	if rebindRec.Code != http.StatusOK {
+		t.Fatalf("rebind-root status=%d body=%s", rebindRec.Code, rebindRec.Body.String())
+	}
+
+	rebound, err := server.sources.Get(source.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageAfterRebind, err := server.files.StorageUsage(rebound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageAfterRebind != 0 {
+		t.Fatalf("usage after rebind to empty root=%d want 0", usageAfterRebind)
+	}
+}
