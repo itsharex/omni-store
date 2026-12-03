@@ -125,7 +125,9 @@ export const useSectionStyles = makeStyles({
     'whiteSpace': 'nowrap',
   },
   sourceIdentityCell: {
-    'maxWidth': '380px',
+    'boxSizing': 'border-box',
+    'width': '340px',
+    'maxWidth': '340px',
   },
   'sourcePreview': {
   'display': 'flex',

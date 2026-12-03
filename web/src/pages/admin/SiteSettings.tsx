@@ -204,6 +204,7 @@ function SiteServiceDialog({ binding, service, sources, onClose, onSaved }: {
 
   const selectedSource = sources.find((item) => item.key === sourceKey)
   const serviceUsable = enabled && !!selectedSource && !selectedSource.is_disabled
+  const bindingChanged = enabled !== binding.enabled || sourceKey !== (binding.source_key ?? '')
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -253,7 +254,7 @@ function SiteServiceDialog({ binding, service, sources, onClose, onSaved }: {
 
   function submit() {
     if (enabled && !selectedSource) { setError('启用服务前，请选择绑定存储源。'); return }
-    if (enabled && selectedSource?.is_disabled) { setError('该存储源已禁用，请启用存储源或选择其他源。'); return }
+    if (enabled && selectedSource?.is_disabled && bindingChanged) { setError('该存储源已禁用，请启用存储源或选择其他源。'); return }
     if (
       isImageBed
       && retention.data

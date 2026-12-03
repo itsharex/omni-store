@@ -80,8 +80,9 @@ try {
   const baseURL = `http://127.0.0.1:${httpPort}`
   const configPath = join(root, 'config.yaml')
   const config = (await readFile(join(projectDir, 'config.test.yaml'), 'utf8'))
-    .replaceAll('127.0.0.1:18080', `127.0.0.1:${httpPort}`)
-    .replaceAll('127.0.0.1:18081', `127.0.0.1:${s3Port}`)
+    .replace(/(http_addr:\s*")[^"]+(")/, `$1127.0.0.1:${httpPort}$2`)
+    .replace(/(public_url:\s*")[^"]+(")/, `$1${baseURL}$2`)
+    .replace(/(s3_addr:\s*")[^"]+(")/, `$1127.0.0.1:${s3Port}$2`)
     .replace('"./.testdata/data"', JSON.stringify(join(root, 'data')))
   await writeFile(configPath, config, { mode: 0o600 })
   const serverBin = join(root, 'omnistore')
