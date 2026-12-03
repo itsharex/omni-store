@@ -2,14 +2,16 @@ import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiRequestError } from '../api/client'
 import { fetchMyFavorites, removeFavorite } from '../api/favorites'
-import { downloadFileUrl } from '../api/sources'
+import { downloadFileUrl, fetchMySources } from '../api/sources'
+import { openSearchDialog } from '../components/search/SearchDialog'
 import { AppFrame } from '../components/shell/AppFrame'
 import { PageHeader } from '../components/shell/PageHeader'
 import { StateView } from '../components/shell/StateView'
 import { Button } from '../components/ui/Button'
 import { ExternalLinkButton } from '../components/ui/LinkButton'
-import { IconDownload, IconFile, IconFolder, IconStar } from '../components/ui/Icon'
+import { IconDownload, IconFile, IconFolder, IconSearch, IconStar } from '../components/ui/Icon'
 import { formatBytes, formatDate } from '../utils/format'
+import { FavoritesEmptyArt, SourceQuickLinks } from './personal/EmptyStateParts'
 import { useStyles } from './Favorites.styles'
 
 export function FavoritesPage() {
@@ -17,11 +19,21 @@ export function FavoritesPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const favorites = useQuery({ queryKey: ['my-favorites'], queryFn: fetchMyFavorites })
+  const sources = useQuery({ queryKey: ['my-sources'], queryFn: fetchMySources })
   const remove = useMutation({
     mutationFn: removeFavorite,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['my-favorites'] }),
   })
   const items = favorites.data ?? []
+  const sourceList = sources.data ?? []
+
+  function openSource(sourceKey: string) {
+    navigate({
+      to: '/app/sources/$sourceKey',
+      params: { sourceKey },
+      search: { path: '/', page: 1 },
+    })
+  }
 
   function open(item: { source_key: string; path: string; type: 'file' | 'dir' }) {
     const target = item.type === 'dir'
@@ -53,9 +65,25 @@ export function FavoritesPage() {
       ) : items.length === 0 ? (
         <StateView
           kind="empty"
-          icon={<IconStar size={22} />}
           title="还没有收藏"
-          action={<Button variant="secondary" onClick={() => navigate({ to: '/app' })}>前往文件</Button>}
+          artwork={<FavoritesEmptyArt />}
+          action={(
+            <>
+              <Button icon={<IconFolder size={16} />} onClick={() => navigate({ to: '/app' })}>前往文件</Button>
+              <Button variant="secondary" icon={<IconSearch size={16} />} onClick={openSearchDialog}>搜索文件</Button>
+            </>
+          )}
+          status={{
+            tone: 'neutral',
+            label: '已收藏 0 项',
+            hint: sourceList.length > 0 ? (
+              <SourceQuickLinks
+                sources={sourceList}
+                onOpenSource={openSource}
+                onOpenAll={() => navigate({ to: '/app' })}
+              />
+            ) : undefined,
+          }}
         />
       ) : (
         <section className={css.panel} aria-label="收藏列表">

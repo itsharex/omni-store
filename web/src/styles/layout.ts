@@ -30,6 +30,14 @@ export const layout = {
   stateMaxWidth: '960px',
   stateWatermarkWidth: '300px',
   stateWatermarkHeight: '264px',
+  // 工作台空状态的几何线稿舞台尺寸（>32px，按约定放这里）
+  stateArtworkStageWidth: '300px',
+  stateArtworkStageHeight: '204px',
+  stateArtworkWidth: '264px',
+  stateArtworkHeight: '188px',
+  stateArtworkCompactWidth: '216px',
+  stateArtworkCompactHeight: '154px',
+  stateArtworkGap: '48px',
   // 空状态里的图标块（>32px，按约定放这里）
   stateIconSize: '48px',
 
@@ -69,6 +77,12 @@ export const layout = {
   // 也喂 Fluent 组件的数值 props（如 Toaster 的 offset），只有一处事实。
   dialogWidthPx: 480,
   dialogWideWidthPx: 640,
+  dialogLargeWidthPx: 740,
+  // 访问策略弹窗的受控列表高度与表格列宽上限（>32px，按约定集中在这里）
+  policyPickerHeight: 'clamp(220px, 34dvh, 304px)',
+  policyNameMaxWidth: '220px',
+  policyUsersMaxWidth: '240px',
+  policyBadgeMaxWidth: '220px',
   // 短表单弹窗的内容区最小高度：标题与按钮区之外仍保留呼吸空间。
   dialogMinContentHeight: '140px',
   toastMaxWidthPx: 420,

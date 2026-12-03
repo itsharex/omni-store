@@ -2,6 +2,8 @@ import { useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { fetchShares, revokeShare, type FileShare } from '../api/shares'
+import { fetchMySources } from '../api/sources'
+import { openSearchDialog } from '../components/search/SearchDialog'
 import { AppFrame } from '../components/shell/AppFrame'
 import { PageHeader } from '../components/shell/PageHeader'
 import { StateView } from '../components/shell/StateView'
@@ -10,9 +12,10 @@ import { Badge } from '../components/ui/Badge'
 import { DialogWrap } from '../components/ui/Dialog'
 import { Button } from '../components/ui/Button'
 import { ExternalLinkButton } from '../components/ui/LinkButton'
-import { IconCopy, IconExternalLink, IconFile, IconFolder, IconLink, IconQr, IconTrash } from '../components/ui/Icon'
+import { IconCopy, IconExternalLink, IconFile, IconFolder, IconLink, IconQr, IconSearch, IconTrash } from '../components/ui/Icon'
 import { toastSuccess } from '../components/ui/Toast'
 import { formatDate } from '../utils/format'
+import { SharesEmptyArt, SourceQuickLinks } from './personal/EmptyStateParts'
 import { useStyles } from './Shares.styles'
 
 export function SharesPage() {
@@ -20,8 +23,18 @@ export function SharesPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const shares = useQuery({ queryKey: ['shares'], queryFn: fetchShares })
+  const sources = useQuery({ queryKey: ['my-sources'], queryFn: fetchMySources })
   const [revokeTarget, setRevokeTarget] = useState<FileShare | null>(null)
   const [qrTarget, setQrTarget] = useState<FileShare | null>(null)
+  const sourceList = sources.data ?? []
+
+  function openSource(sourceKey: string) {
+    navigate({
+      to: '/app/sources/$sourceKey',
+      params: { sourceKey },
+      search: { path: '/', page: 1 },
+    })
+  }
 
   const revoke = useMutation({
     mutationFn: (key: string) => revokeShare(key),
@@ -58,9 +71,25 @@ export function SharesPage() {
       {shares.isSuccess && shares.data.length === 0 ? (
         <StateView
           kind="empty"
-          icon={<IconLink size={22} />}
           title="还没有分享"
-          action={<Button variant="secondary" onClick={() => navigate({ to: '/app' })}>前往文件</Button>}
+          artwork={<SharesEmptyArt />}
+          action={(
+            <>
+              <Button icon={<IconFolder size={16} />} onClick={() => navigate({ to: '/app' })}>前往文件</Button>
+              <Button variant="secondary" icon={<IconSearch size={16} />} onClick={openSearchDialog}>搜索文件</Button>
+            </>
+          )}
+          status={{
+            tone: 'neutral',
+            label: '有效分享 0 条',
+            hint: sourceList.length > 0 ? (
+              <SourceQuickLinks
+                sources={sourceList}
+                onOpenSource={openSource}
+                onOpenAll={() => navigate({ to: '/app' })}
+              />
+            ) : undefined,
+          }}
         />
       ) : null}
       {shares.isSuccess && shares.data.length > 0 ? (

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 import {
   Caption1Strong,
   MessageBar,
@@ -66,6 +66,7 @@ export function StateView({
   description,
   action,
   icon,
+  artwork,
   rows,
   className,
 }: {
@@ -76,7 +77,7 @@ export function StateView({
   eyebrow?: ReactNode
   /** 公开侧品牌状态面：LogoMark + 品牌色底纹 + 等距立方体水印。 */
   brand?: boolean
-  /** 底部状态签名：左侧状态点与结论，右侧补充说明。 */
+  /** 底部状态签名：左侧状态点与结论，右侧补充说明或快捷跳转。 */
   status?: StateStatus
   /** 页面唯一标题时用 h1；嵌在页头下方时保持 h2。 */
   titleAs?: 1 | 2
@@ -84,13 +85,17 @@ export function StateView({
   description?: ReactNode
   action?: ReactNode
   icon?: ReactNode
+  /** 工作台空状态右侧的等距几何线稿（与 brand 水印互斥，存在时替代 48px 图标砖）。 */
+  artwork?: ReactNode
   rows?: number
   className?: string
 }) {
   const css = useShellStyles()
+  const latticeId = useId()
   const role = ROLE[kind]
   const busy = kind === 'pending' || kind === 'loading'
   const live = busy ? { role, 'aria-busy': true as const } : { role }
+  const illustrated = Boolean(artwork) && !brand
 
   // plain：用在已有卡片/表格内部，不画自己的边框，也不引入 h2 标题。
   if (layout === 'plain') {
@@ -125,6 +130,7 @@ export function StateView({
   const surface = mergeClasses(
     css.stateSurface,
     brand ? css.stateSurfaceBranded : undefined,
+    illustrated ? css.stateSurfaceIllustrated : undefined,
     layout === 'fill' ? css.stateFill : undefined,
     kind === 'pending' ? css.stateBusy : undefined,
     className ?? '',
@@ -144,6 +150,30 @@ export function StateView({
       : <h2 className={css.stateTitle}>{title}</h2>
     : null
 
+  const content = (
+    <div
+      className={mergeClasses(
+        css.stateContent,
+        brand ? css.stateContentBranded : undefined,
+        illustrated ? css.stateContentIllustrated : undefined,
+      )}
+    >
+      {icon && !brand && !illustrated ? <span className={css.stateIcon}>{icon}</span> : null}
+      {heading}
+      {description ? <p className={css.stateDescription}>{description}</p> : null}
+      {action ? (
+        <div
+          className={mergeClasses(
+            css.stateActionsStart,
+            illustrated ? css.stateActionsIllustrated : undefined,
+          )}
+        >
+          {action}
+        </div>
+      ) : null}
+    </div>
+  )
+
   return (
     <section className={surface} {...live}>
       {kind === 'loading' ? (
@@ -160,19 +190,29 @@ export function StateView({
               ) : null}
             </div>
           )}
-          <div className={mergeClasses(css.stateContent, brand ? css.stateContentBranded : undefined)}>
-            {icon && !brand ? <span className={css.stateIcon}>{icon}</span> : null}
-            {heading}
-            {description ? <p className={css.stateDescription}>{description}</p> : null}
-            {action ? <div className={css.stateActionsStart}>{action}</div> : null}
-          </div>
+          {illustrated ? (
+            <div className={css.stateBodyIllustrated}>
+              {content}
+              <div className={css.stateArtworkStage} aria-hidden="true">
+                <svg className={css.stateArtworkLattice} strokeOpacity="0.11" aria-hidden="true" focusable="false">
+                  <defs>
+                    <pattern id={latticeId} width="88" height="50" patternUnits="userSpaceOnUse">
+                      <path d="M44 0 88 25 44 50 0 25Z" fill="none" stroke="currentColor" strokeWidth="1" />
+                    </pattern>
+                  </defs>
+                  <rect width="100%" height="100%" fill={`url(#${latticeId})`} />
+                </svg>
+                <div className={css.stateArtworkFigure}>{artwork}</div>
+              </div>
+            </div>
+          ) : content}
           {status ? (
             <div className={css.stateFooter}>
               <span className={css.stateStatus}>
                 <span className={css.stateStatusDot} data-tone={status.tone} aria-hidden="true" />
                 {status.label}
               </span>
-              {status.hint ? <span className={css.stateHint}>{status.hint}</span> : null}
+              {status.hint ? <div className={css.stateHint}>{status.hint}</div> : null}
             </div>
           ) : null}
           {brand ? <StateWatermark className={css.stateWatermark} /> : null}

@@ -84,6 +84,13 @@ export const useShellStyles = makeStyles({
   ...shorthands.overflow('hidden'),
   'textAlign': 'left',
   },
+  // 带右侧几何线稿的工作台空状态：把极淡品牌晕染移到线稿背后，正文半边留在干净画布上。
+  stateSurfaceIllustrated: {
+  'backgroundImage': `radial-gradient(66% 120% at 86% 44%, ${tokens.colorBrandBackground2} 0%, transparent 66%)`,
+  [media.md]: {
+    'backgroundImage': `radial-gradient(96% 64% at 50% 20%, ${tokens.colorBrandBackground2} 0%, transparent 70%)`,
+  },
+  },
   stateFill: {
   'minHeight': layout.stateMinHeight,
   'alignContent': 'center',
@@ -114,6 +121,21 @@ export const useShellStyles = makeStyles({
   'letterSpacing': '0.08em',
   'whiteSpace': 'nowrap',
   },
+  stateBodyIllustrated: {
+  'position': 'relative',
+  'zIndex': 1,
+  'display': 'grid',
+  'gridTemplateColumns': `minmax(0px, 1fr) ${layout.stateArtworkStageWidth}`,
+  'alignItems': 'center',
+  'columnGap': layout.stateArtworkGap,
+  'rowGap': tokens.spacingVerticalXXL,
+  'minWidth': '0px',
+  [media.md]: {
+    'gridTemplateColumns': 'minmax(0px, 1fr)',
+    'justifyItems': 'center',
+    'rowGap': tokens.spacingVerticalXXL,
+  },
+  },
   stateContent: {
   'position': 'relative',
   'zIndex': 1,
@@ -121,11 +143,58 @@ export const useShellStyles = makeStyles({
   'justifyItems': 'start',
   'minWidth': '0px',
   },
+  stateContentIllustrated: {
+  [media.md]: {
+    'justifyItems': 'center',
+    'textAlign': 'center',
+  },
+  },
   // 品牌水印占住右侧一条固定栏，正文提前让位，宽屏不压字。
   stateContentBranded: {
   'paddingRight': layout.stateWatermarkWidth,
   [media.md]: {
     'paddingRight': '0px',
+  },
+  },
+  // 右侧几何线稿舞台：极淡等距菱形晶格（与首页同一 88×50 网格比例）+ 业务等距线稿。
+  // 窄屏收在正文上方居中，保持呼吸与辨识度而不挤压按钮。
+  stateArtworkStage: {
+  'position': 'relative',
+  'display': 'grid',
+  'placeItems': 'center',
+  'width': layout.stateArtworkStageWidth,
+  'height': layout.stateArtworkStageHeight,
+  'justifySelf': 'end',
+  'pointerEvents': 'none',
+  'animation': 'omnistore-rise 460ms cubic-bezier(0.16,1,0.3,1) 80ms both',
+  [media.md]: {
+    'order': -1,
+    'justifySelf': 'center',
+    'width': layout.stateArtworkCompactWidth,
+    'height': layout.stateArtworkCompactHeight,
+  },
+  },
+  stateArtworkLattice: {
+  'position': 'absolute',
+  'inset': '0px',
+  'display': 'block',
+  'width': '100%',
+  'height': '100%',
+  'color': tokens.colorBrandStroke1,
+  'maskImage': 'radial-gradient(ellipse 70% 70% at 54% 50%, black 0%, transparent 74%)',
+  },
+  stateArtworkFigure: {
+  'position': 'relative',
+  'zIndex': 1,
+  'display': 'flex',
+  'alignItems': 'center',
+  'justifyContent': 'center',
+  'width': layout.stateArtworkWidth,
+  'height': layout.stateArtworkHeight,
+  'color': tokens.colorBrandStroke1,
+  [media.md]: {
+    'width': layout.stateArtworkCompactWidth,
+    'height': layout.stateArtworkCompactHeight,
   },
   },
   stateWatermark: {
@@ -150,15 +219,19 @@ export const useShellStyles = makeStyles({
   'position': 'relative',
   'zIndex': 1,
   'display': 'flex',
-  'alignItems': 'baseline',
+  'alignItems': 'center',
   'justifyContent': 'space-between',
   'flexWrap': 'wrap',
-  ...shorthands.gap(tokens.spacingHorizontalM, tokens.spacingHorizontalL),
+  'columnGap': tokens.spacingHorizontalL,
+  'rowGap': tokens.spacingVerticalM,
   'marginTop': tokens.spacingVerticalXXXL,
   ...shorthands.padding(tokens.spacingVerticalL, '0px', '0px'),
   'borderBlockStartWidth': tokens.strokeWidthThin,
   'borderBlockStartStyle': 'solid',
   'borderBlockStartColor': tokens.colorNeutralStroke2,
+  [media.md]: {
+    'marginTop': tokens.spacingVerticalXXL,
+  },
   },
   stateStatus: {
   'display': 'inline-flex',
@@ -167,6 +240,7 @@ export const useShellStyles = makeStyles({
   'color': tokens.colorNeutralForeground2,
   'fontSize': tokens.fontSizeBase200,
   'lineHeight': tokens.lineHeightBase200,
+  'fontVariantNumeric': 'tabular-nums',
   },
   stateStatusDot: {
   'width': '6px',
@@ -254,6 +328,12 @@ export const useShellStyles = makeStyles({
   'justifyContent': 'flex-start',
   'gap': tokens.spacingHorizontalS,
   'marginTop': tokens.spacingVerticalXXL,
+  },
+  stateActionsIllustrated: {
+  'marginTop': tokens.spacingVerticalM,
+  [media.md]: {
+    'justifyContent': 'center',
+  },
   },
   stateIcon: {
   'display': 'inline-flex',

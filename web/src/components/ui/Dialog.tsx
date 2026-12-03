@@ -55,8 +55,12 @@ interface DialogProps {
   onOpenChange: (open: boolean) => void
   title: ReactNode
   description?: ReactNode
-  /** 宽弹窗,用于编辑复杂表单(多字段)。 */
+  /** 宽弹窗（640px）,用于编辑复杂表单(多字段)。 */
   wide?: boolean
+  /** 大号弹窗（740px）,用于含筛选列表与多列操作区的配置工作台（如访问策略）。 */
+  large?: boolean
+  /** 底部操作栏左侧的摘要信息（如实时已选计数），不占正文垂直空间。 */
+  footerStart?: ReactNode
   /** 底部按钮区(通常是"取消 / 确认")。 */
   footer?: ReactNode
   children: ReactNode
@@ -68,6 +72,8 @@ export function DialogWrap({
   title,
   description,
   wide,
+  large,
+  footerStart,
   footer,
   children,
 }: DialogProps) {
@@ -79,9 +85,14 @@ export function DialogWrap({
   // `open={x !== null}` 且标题/正文也取自同一个 x，于是这段动画里弹窗会渲染成
   // 「x 为空」的样子：标题翻成兜底文案、正文塌成一团 —— 用户看到的是"关掉一个
   // 又闪出另一个"。这里冻结最后一次打开时的画面，动画期间继续显示它。
-  const shown = useRef({ title, description, wide, footer, children })
-  if (open) shown.current = { title, description, wide, footer, children }
+  const shown = useRef({ title, description, wide, large, footerStart, footer, children })
+  if (open) shown.current = { title, description, wide, large, footerStart, footer, children }
   const view = shown.current
+  const targetWidthPx = view.large
+    ? layout.dialogLargeWidthPx
+    : view.wide
+      ? layout.dialogWideWidthPx
+      : layout.dialogWidthPx
 
   useLayoutEffect(() => {
     if (!open) return
@@ -123,7 +134,7 @@ export function DialogWrap({
             } as object
           }
           style={{
-            width: `min(${view.wide ? layout.dialogWideWidthPx : layout.dialogWidthPx}px, calc(100vw - ${layout.viewportInsetPx}px))`,
+            width: `min(${targetWidthPx}px, calc(100vw - ${layout.viewportInsetPx}px))`,
             maxWidth: `calc(100vw - ${layout.viewportInsetPx}px)`,
             zIndex: DIALOG_BASE_Z_INDEX + layerOffset + 1,
           }}
@@ -136,7 +147,7 @@ export function DialogWrap({
               icon={<CloseIcon />}
             />
           </DialogTrigger>
-          <DialogBody>
+          <DialogBody className={css.body}>
             {/*
               DialogBody 是显式三行网格（title/content/actions），游离的 <p> 会被
               自动排到底部、挤占按钮区。整块包进 title 行。
@@ -146,8 +157,15 @@ export function DialogWrap({
               {view.description ? <p className={css.description}>{view.description}</p> : null}
             </div>
             <DialogContent className={css.content}>{view.children}</DialogContent>
-            {view.footer ? (
-              <DialogActions className={css.actions}>{view.footer}</DialogActions>
+            {view.footer || view.footerStart ? (
+              <DialogActions
+                fluid={Boolean(view.footerStart)}
+                className={view.footerStart ? css.actionsSplit : css.actions}
+                style={view.footerStart ? { gridColumn: '1 / -1', justifySelf: 'stretch', width: '100%' } : undefined}
+              >
+                {view.footerStart ? <div className={css.footerStart}>{view.footerStart}</div> : null}
+                <div className={css.footerButtons}>{view.footer}</div>
+              </DialogActions>
             ) : null}
           </DialogBody>
         </DialogSurface>

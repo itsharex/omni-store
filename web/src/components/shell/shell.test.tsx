@@ -104,6 +104,25 @@ describe('StateView', () => {
     )
     expect(html).toMatch(/data-tone="warning"[^>]*aria-hidden="true"/)
   })
+
+  it('renders custom artwork inside an aria-hidden stage and suppresses the default icon tile', () => {
+    const html = renderToStaticMarkup(
+      <StateView
+        kind="empty"
+        title="还没有收藏"
+        icon={<span data-testid="fallback-icon" />}
+        artwork={<svg data-testid="custom-art" aria-hidden="true" />}
+        action={<button type="button">前往文件</button>}
+        status={{ tone: 'neutral', label: '已收藏 0 项', hint: <nav aria-label="直达存储源" /> }}
+      />,
+    )
+    expect(html).not.toContain('role="status"')
+    expect(html).not.toContain('role="alert"')
+    expect(html).not.toContain('fallback-icon')
+    expect(html).toContain('data-testid="custom-art"')
+    expect(html).toContain('已收藏 0 项')
+    expect(html).toContain('aria-label="直达存储源"')
+  })
 })
 
 describe('ServiceStatus', () => {
